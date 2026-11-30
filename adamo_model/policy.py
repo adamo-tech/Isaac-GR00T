@@ -133,7 +133,11 @@ class Gr00tN17Policy:
         self.saved_miss_count = 0
 
     def infer(self, observation, task, prefix=None, inference_delay=0, real_time_chunking=True):
-        action_prefix = None if prefix is None or not real_time_chunking else {name: prefix[:, start:end] for name, (start, end) in embodiment.ranges(action_parts(self.parts)).items()}
+        action_prefix = (
+            None
+            if prefix is None or len(prefix) == 0 or not real_time_chunking
+            else {name: prefix[:, start:end] for name, (start, end) in embodiment.ranges(action_parts(self.parts)).items()}
+        )
         actions = self.fast.get_action(
             embodiment.gr00t_observation(observation, task, self.mapping["images"], self.parts), action_prefix, inference_delay
         )
@@ -184,4 +188,9 @@ def load(policy):
         H=embodiment.IMAGE_SIZE,
         W=embodiment.IMAGE_SIZE,
     )
-    return Gr00tN17Policy(fast, mapping)
+    gr00t = Gr00tN17Policy(fast, mapping)
+    miss_count = counters["inductor"]["fxgraph_cache_miss"]
+    if miss_count:
+        save_compile_cache()
+        gr00t.saved_miss_count = miss_count
+    return gr00t

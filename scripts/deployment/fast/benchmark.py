@@ -112,7 +112,7 @@ def main(cfg: Config) -> None:
     fah = c["fah"]
     with torch.inference_mode():
         state_features = ah.state_encoder(fast.state, fast.emb_id)
-        vl = c["vl_self_attention"](ah.vlln(fast.llm.out["embeddings"].to(fast.dtype)), attention_mask=c["token_mask"][None, None])
+        vl = c["vl_self_attention"](ah.vlln(c["llm_io"][0]["embeddings"].to(fast.dtype)), attention_mask=c["token_mask"][None, None])
         kv = fah.cross_kv(vl, c["token_mask"])
         actions = fast.noise.clone()
         step_graph = torch.cuda.CUDAGraph()

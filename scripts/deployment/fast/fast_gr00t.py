@@ -128,6 +128,15 @@ class TrtRunner:
             self.ctx.set_tensor_address(n, self.out[n].data_ptr())
         return self.out, self._keep
 
+    def use(self, io):
+        out, keep = io
+        self.out, self._keep = out, keep
+        for n in self.inputs:
+            self.ctx.set_input_shape(n, tuple(keep[n].shape))
+            self.ctx.set_tensor_address(n, keep[n].data_ptr())
+        for n in self.outputs:
+            self.ctx.set_tensor_address(n, out[n].data_ptr())
+
     def __call__(self):
         assert self.ctx.execute_async_v3(torch.cuda.current_stream().cuda_stream)
         return self.out
@@ -195,7 +204,12 @@ class FastActionHead(torch.nn.Module):
         for i, src in self.cross_src.items():
             a = self.blocks[i].attn1
             enc, mask = subsets[src]
-            kv.append((self._heads(a.to_k(enc)), self._heads(a.to_v(enc)), mask))
+            k, v = self._heads(a.to_k(enc)), self._heads(a.to_v(enc))
+            if src == "text":
+                torch._dynamo.mark_dynamic(k, 2)
+                torch._dynamo.mark_dynamic(v, 2)
+                torch._dynamo.mark_dynamic(mask, 3)
+            kv.append((k, v, mask))
         return kv
 
     def step(self, actions, state_features, kv, t: torch.Tensor, emb_id, velocity_strength):
@@ -296,7 +310,9 @@ class FastGr00t:
         )
         shortest_length = bucket_token_count * math.ceil(empty_ids.shape[1] / bucket_token_count)
         lengths = [*range(shortest_length, maximum_length, bucket_token_count), maximum_length]
-        self.graphs = {length: self._build(length) for length in lengths}
+        self.pool = torch.cuda.graph_pool_handle()
+        built = {length: self._build(length) for length in reversed(lengths)}
+        self.graphs = {length: built[length] for length in lengths}
 
     # ---------- instruction-dependent constants ----------
     def _token_ids(self, instruction):
@@ -335,7 +351,9 @@ class FastGr00t:
 
     def _prepare_instruction(self, instruction):
         ids = self._token_ids(instruction)
-        length = next(length for length in self.graphs if length >= ids.shape[1])
+        length = next((length for length in self.graphs if length >= ids.shape[1]), None)
+        if length is None:
+            raise ValueError(f"Instruction token length {ids.shape[1]} exceeds max engine length {max(self.graphs)}")
         return length, *self._embed(ids, length)
 
     # ---------- the captured computation ----------
@@ -361,7 +379,11 @@ class FastGr00t:
 
     def _part_b(self, c, fah):
         feats = self.llm.out["embeddings"]
-        vl = c["vl_self_attention"](self.ah.vlln(feats.to(self.dtype)), attention_mask=c["token_mask"][None, None])
+        self_attention_input = self.ah.vlln(feats.to(self.dtype))
+        self_attention_mask = c["token_mask"][None, None]
+        torch._dynamo.mark_dynamic(self_attention_input, 1)
+        torch._dynamo.mark_dynamic(self_attention_mask, 2)
+        vl = c["vl_self_attention"](self_attention_input, attention_mask=self_attention_mask)
         state_features = self.ah.state_encoder(self.state, self.emb_id)
         kv = fah.cross_kv(vl, c["token_mask"])
         actions = torch.where(self.prefix_mask, self.prefix, self.noise)
@@ -428,18 +450,18 @@ class FastGr00t:
         torch.cuda.current_stream().wait_stream(side)
         if self.llm_static:
             g = torch.cuda.CUDAGraph()
-            with torch.cuda.graph(g, capture_error_mode="thread_local"), torch.inference_mode():
+            with torch.cuda.graph(g, pool=self.pool, capture_error_mode="thread_local"), torch.inference_mode():
                 self._forward(c, fah)
             c["graph"] = g
             return c
         # The stock LLM engine is not stream-capturable (data-dependent shapes in the deepstack
         # injection), so it is enqueued between two graphs; nothing waits on the host in between.
         ga, gb = torch.cuda.CUDAGraph(), torch.cuda.CUDAGraph()
-        with torch.cuda.graph(ga, capture_error_mode="thread_local"), torch.inference_mode():
+        with torch.cuda.graph(ga, pool=self.pool, capture_error_mode="thread_local"), torch.inference_mode():
             self._part_a(c)
         with torch.inference_mode():
             self.llm()
-        with torch.cuda.graph(gb, capture_error_mode="thread_local"), torch.inference_mode():
+        with torch.cuda.graph(gb, pool=self.pool, capture_error_mode="thread_local"), torch.inference_mode():
             self._part_b(c, fah)
         c["graph_a"], c["graph_b"] = ga, gb
         return c
