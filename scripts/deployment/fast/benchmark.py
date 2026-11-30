@@ -94,10 +94,9 @@ def main(cfg: Config) -> None:
     if cfg.lora_dir:
         merge_lora(policy.model)
 
-    fast = FastGr00t(policy, cfg.engine_dir, H=cfg.height, W=cfg.width)
     t0 = time.time()
-    fast.get_action(obs)
-    print(f"first call (compile + capture): {time.time() - t0:.1f} s")
+    fast = FastGr00t(policy, cfg.engine_dir, H=cfg.height, W=cfg.width)
+    print(f"load (compile + capture): {time.time() - t0:.1f} s")
 
     def compare(label):
         pred = fast.infer_normalized(fast.state.clone(), instruction, noise=noise).float()
@@ -108,12 +107,13 @@ def main(cfg: Config) -> None:
         )
 
     compare("fast vs eager")
-    c = fast.graphs[instruction]
+    c = fast.graphs[fast.instructions[instruction][0]]
     print("graph replay:     ", bench(lambda: fast.replay(c), cfg.iters))
     fah = c["fah"]
     with torch.inference_mode():
         state_features = ah.state_encoder(fast.state, fast.emb_id)
-        kv = fah.cross_kv(fast.vlsa.out["output"])
+        vl = c["vl_self_attention"](ah.vlln(fast.llm.out["embeddings"].to(fast.dtype)), attention_mask=c["token_mask"][None, None])
+        kv = fah.cross_kv(vl, c["token_mask"])
         actions = fast.noise.clone()
         step_graph = torch.cuda.CUDAGraph()
         with torch.cuda.graph(step_graph):
