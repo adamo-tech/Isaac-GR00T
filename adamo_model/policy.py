@@ -117,13 +117,13 @@ class Gr00tN17Policy:
         return embodiment.robot_actions(actions, self.parts)
 
 
-def engine_directory(model_directory, camera_count):
+def engine_directory(model_directory, embodiment_tag, name, height, width):
     directory = (
         ENGINES
         / torch.cuda.get_device_name()
         / tensorrt.__version__
-        / f"{embodiment.IMAGE_SIZE}x{embodiment.IMAGE_SIZE}"
-        / f"{camera_count}-cameras"
+        / f"{height}x{width}"
+        / name
     )
 
     if not directory.exists():
@@ -131,9 +131,9 @@ def engine_directory(model_directory, camera_count):
         build_engines(
             Config(
                 model_path=str(model_directory),
-                embodiment_tag=embodiment.EMBODIMENT_TAG.value,
-                height=embodiment.IMAGE_SIZE,
-                width=embodiment.IMAGE_SIZE,
+                embodiment_tag=embodiment_tag,
+                height=height,
+                width=width,
                 engine_dir=str(partial),
                 onnx_dir=tempfile.mkdtemp(),
             )
@@ -143,6 +143,18 @@ def engine_directory(model_directory, camera_count):
     return directory
 
 
+def fast_policy(gr00t_policy, model_directory, name, height, width):
+    COMPILE_CACHE.load()
+    fast = FastGr00t(
+        gr00t_policy,
+        str(engine_directory(model_directory, gr00t_policy.embodiment_tag.value, name, height, width)),
+        H=height,
+        W=width,
+    )
+    COMPILE_CACHE.save_new()
+    return fast
+
+
 def load(policy):
     weights = model_storage.fetch(policy["model_weights"])
     mapping = json.loads((weights / "mapping.json").read_text())
@@ -150,12 +162,11 @@ def load(policy):
         embodiment.base_checkpoint(), weights, Path(tempfile.mkdtemp())
     )
     gr00t_policy = load_lora_policy(model_directory, weights, embodiment.EMBODIMENT_TAG.value)
-    COMPILE_CACHE.load()
-    fast = FastGr00t(
+    fast = fast_policy(
         gr00t_policy,
-        str(engine_directory(model_directory, len(mapping["images"]))),
-        H=embodiment.IMAGE_SIZE,
-        W=embodiment.IMAGE_SIZE,
+        model_directory,
+        f"{len(mapping['images'])}-cameras",
+        embodiment.IMAGE_SIZE,
+        embodiment.IMAGE_SIZE,
     )
-    COMPILE_CACHE.save_new()
     return Gr00tN17Policy(fast, mapping)

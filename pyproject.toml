@@ -76,6 +76,8 @@ dev = [
 
 [project.entry-points."adamo.models"]
 "nvidia/GR00T-N1.7" = "adamo_model"
+"nvidia/GR00T-N1.7-DROID" = "adamo_model.droid"
+"nvidia/GR00T-N1.7-LIBERO" = "adamo_model.libero"
 
 [tool.setuptools.packages.find]
 where = ["."]
