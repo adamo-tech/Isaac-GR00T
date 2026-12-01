@@ -59,7 +59,13 @@ import os
 import sys
 from typing import Optional
 
+from gr00t.deployment.action_padding import (
+    HIDDEN_ATTENTION_MASK,
+    assert_dit_engine_matches_action_padding,
+    strict_action_masks,
+)
 from gr00t.deployment.modes import InferenceMode
+from gr00t.deployment.vl_padding import assert_plain_dit_sees_no_vl_padding
 import torch
 from transformers.feature_extraction_utils import BatchFeature
 
@@ -82,6 +88,52 @@ from .n1d7_optimization_config import (  # noqa: E402
     format_quantization_summary,
 )
 from .trt_torch import Engine  # noqa: E402
+
+
+def _validate_vl_attention_engine(engine, *, mask_vl_padding=False):
+    """Check that the VL engine has a mask input exactly when the action head masks VL padding.
+
+    A mismatched engine is closed before raising, since the caller never keeps it.
+    """
+    has_mask = any(name == "attention_mask" for name, *_ in engine.in_meta)
+    if has_mask != mask_vl_padding:
+        engine.close()
+        raise ValueError(
+            "VL Self-Attention engine attention_mask binding does not match the action "
+            f"head's mask_vl_padding={mask_vl_padding} (strict_vl_padding_mask, unless "
+            "vl_self_attention uses positional embeddings). Re-export vl_self_attention.onnx "
+            "and rebuild vl_self_attention.engine from this checkpoint."
+        )
+
+
+def _refine_vl_features(action_head, backbone_output, engine=None, *, cache_outputs=None):
+    """Apply the same VL padding mask in PyTorch and TensorRT inference.
+
+    Engine loaders validate the mask binding once, so it is not rechecked per call.
+    """
+    features = backbone_output["backbone_features"]
+    vlln_param = next(action_head.vlln.parameters(), None)
+    if vlln_param is not None:
+        features = features.to(dtype=vlln_param.dtype)
+    if engine is None:
+        # Refine a copy so the caller's backbone_output stays unchanged, as with TRT.
+        refined = action_head.process_backbone_output(
+            BatchFeature(data={**backbone_output, "backbone_features": features})
+        )
+        return refined["backbone_features"]
+    strict = action_head.mask_vl_padding
+    features = action_head.vlln(features)
+    features = features.to(dtype=engine.dtype_of("hidden_states"))
+    engine.set_runtime_tensor_shape("hidden_states", features.shape)
+    kwargs = {} if cache_outputs is None else {"cache_outputs": cache_outputs}
+    if strict:
+        mask = backbone_output.get("backbone_attention_mask")
+        if mask is None:
+            mask = torch.ones(features.shape[:2], dtype=torch.bool, device=features.device)
+        mask = mask.to(device=features.device, dtype=engine.dtype_of("attention_mask"))
+        engine.set_runtime_tensor_shape("attention_mask", mask.shape)
+        kwargs["attention_mask"] = mask
+    return engine(hidden_states=features, **kwargs)["output"]
 
 
 class GraphSafeEngine(Engine):
@@ -188,6 +240,10 @@ class ActionHeadGraphState:
     position_embeddings: Optional[torch.Tensor]
     graph: Optional[torch.cuda.CUDAGraph] = None
     output: Optional[torch.Tensor] = None
+    # Set only for a strict_action_padding_mask checkpoint.
+    action_mask: Optional[torch.Tensor] = None
+    action_token_mask: Optional[torch.Tensor] = None
+    hidden_attention_mask: Optional[torch.Tensor] = None
 
 
 class OptimizedActionHeadRunner:
@@ -218,12 +274,16 @@ class OptimizedActionHeadRunner:
 
         # Reused directories may contain a stale full-pipeline VL attention engine.
         # Action-head-only exports retain this module in PyTorch.
-        vl_sa_path = os.path.join(engine_dir, "vl_self_attention.engine")
-        self.vl_sa_engine = (
-            GraphSafeEngine(vl_sa_path)
-            if metadata.get("export_mode") == "full_pipeline" and os.path.exists(vl_sa_path)
+        vl_sa_path = (
+            vl_self_attention_engine_path(action_head, engine_dir, metadata)
+            if metadata.get("export_mode") == "full_pipeline"
             else None
         )
+        self.vl_sa_engine = GraphSafeEngine(vl_sa_path) if vl_sa_path is not None else None
+        if self.vl_sa_engine is not None:
+            _validate_vl_attention_engine(
+                self.vl_sa_engine, mask_vl_padding=action_head.mask_vl_padding
+            )
         self.state_encoder_engine = GraphSafeEngine(
             os.path.join(engine_dir, "state_encoder.engine")
         )
@@ -270,6 +330,9 @@ class OptimizedActionHeadRunner:
             raise RuntimeError(
                 "Optimized metadata does not match the Action Encoder/DiT interfaces"
             )
+        assert_dit_engine_matches_action_padding(
+            self.action_head.config, dit_inputs, "Optimized TensorRT action head"
+        )
 
     def _load_constants(self, path: str):
         constants = torch.load(path, map_location="cpu", weights_only=True)
@@ -390,6 +453,13 @@ class OptimizedActionHeadRunner:
         state.backbone_attention_mask.copy_(backbone_output.backbone_attention_mask)
         state.state.copy_(self._reshape_state(action_input.state))
         state.embodiment_id.copy_(action_input.embodiment_id)
+        if state.action_mask is not None:
+            masks = strict_action_masks(
+                self.action_head.config, action_input, state.actions, state.state.shape[1]
+            )
+            state.action_mask.copy_(masks.action)
+            state.action_token_mask.copy_(masks.tokens)
+            state.hidden_attention_mask.copy_(masks.hidden)
 
     def _make_graph_state(self, backbone_output, action_input):
         device = backbone_output.backbone_features.device
@@ -442,17 +512,28 @@ class OptimizedActionHeadRunner:
             output_modulations=self.constants["output_modulations"],
             position_embeddings=self.position_embeddings,
         )
+        masks = strict_action_masks(
+            self.action_head.config, action_input, actions, action_state.shape[1]
+        )
+        if masks is not None:
+            state.action_mask = torch.empty_like(masks.action)
+            state.action_token_mask = torch.empty_like(masks.tokens)
+            state.hidden_attention_mask = torch.empty_like(masks.hidden)
         self._copy_inputs(state, backbone_output, action_input)
         return state
 
     def _execute(self, state, cache_outputs=True):
-        backbone_features = self.action_head.vlln(state.backbone_features)
-        if self.vl_sa_engine is not None:
-            backbone_features = backbone_features.to(self.vl_sa_engine.dtype_of("hidden_states"))
-            self.vl_sa_engine.set_runtime_tensor_shape("hidden_states", backbone_features.shape)
-            vl_embs = self.vl_sa_engine(backbone_features, cache_outputs=cache_outputs)["output"]
-        else:
-            vl_embs = self.action_head.vl_self_attention(backbone_features)
+        vl_embs = _refine_vl_features(
+            self.action_head,
+            BatchFeature(
+                data={
+                    "backbone_features": state.backbone_features,
+                    "backbone_attention_mask": state.backbone_attention_mask,
+                }
+            ),
+            self.vl_sa_engine,
+            cache_outputs=cache_outputs,
+        )
 
         vl_embs = vl_embs.to(self.cross_kv_engine.dtype_of("vl_embs"))
         self.cross_kv_engine.set_runtime_tensor_shape("vl_embs", vl_embs.shape)
@@ -468,6 +549,8 @@ class OptimizedActionHeadRunner:
 
         actions = state.actions
         actions.copy_(state.initial_actions)
+        if state.action_mask is not None:
+            actions.mul_(state.action_mask)
         dit_dtype = self.dit_engine.dtype_of("sa_embs")
         time_delta = 1.0 / self.action_head.num_inference_timesteps
         for step in range(self.action_head.num_inference_timesteps):
@@ -487,6 +570,10 @@ class OptimizedActionHeadRunner:
             )["output"]
             if state.position_embeddings is not None:
                 action_features = action_features + state.position_embeddings
+            if state.action_token_mask is not None:
+                action_features = action_features * state.action_token_mask.to(
+                    action_features.dtype
+                )
 
             dit_inputs = {
                 "sa_embs": torch.cat((state_features, action_features), dim=1).to(dit_dtype),
@@ -497,6 +584,8 @@ class OptimizedActionHeadRunner:
                 "image_mask": state.image_mask,
                 "backbone_attention_mask": state.backbone_attention_mask,
             }
+            if state.hidden_attention_mask is not None:
+                dit_inputs[HIDDEN_ATTENTION_MASK] = state.hidden_attention_mask
             for name, tensor in dit_inputs.items():
                 self.dit_engine.set_runtime_tensor_shape(name, tensor.shape)
             model_output = self.dit_engine(cache_outputs=cache_outputs, **dit_inputs)["output"]
@@ -508,7 +597,12 @@ class OptimizedActionHeadRunner:
             prediction = self.action_decoder_engine(
                 model_output, state.embodiment_id, cache_outputs=cache_outputs
             )["output"]
-            actions.add_(prediction[:, -self.action_head.action_horizon :], alpha=time_delta)
+            velocity = prediction[:, -self.action_head.action_horizon :]
+            if state.action_mask is not None:
+                velocity = velocity * state.action_mask
+            actions.add_(velocity, alpha=time_delta)
+            if state.action_mask is not None:
+                actions.mul_(state.action_mask)
         return actions
 
     def _capture_graph(self, state):
@@ -624,6 +718,21 @@ def _load_engine_metadata(engine_dir):
             break
     _ENGINE_METADATA_CACHE[engine_dir] = metadata
     return metadata
+
+
+def vl_self_attention_engine_path(action_head, engine_dir, metadata):
+    """Return the VL self-attention engine to load, or None to keep the PyTorch module."""
+    path = os.path.join(engine_dir, "vl_self_attention.engine")
+    if not os.path.exists(path):
+        return None
+    if metadata is not None and not metadata.get("vl_self_attention_exported", True):
+        logger.warning(
+            "Ignoring %s: the export kept VL self-attention in PyTorch, so this engine is "
+            "left over from an earlier export into the same directory.",
+            path,
+        )
+        return None
+    return path
 
 
 def _engine_path(engine_dir, component, default_precision="bf16"):
@@ -1058,23 +1167,13 @@ def action_head_tensorrt_forward(self, backbone_output, action_input, options=No
         backbone_output: BatchFeature with backbone_features, backbone_attention_mask, image_mask
         action_input: BatchFeature with state, embodiment_id
     """
+    assert_plain_dit_sees_no_vl_padding(
+        self.config, backbone_output.get("backbone_attention_mask", None), "TensorRT action head"
+    )
     # --- VLLN (PyTorch) + vl_self_attention (TRT if available, else PyTorch) ---
-    backbone_features = backbone_output.backbone_features
-    # Keep dtype consistent with the PyTorch LayerNorm parameters to avoid
-    # fp16/bf16 mismatch when TRT backbone output precision differs.
-    vlln_param = next(self.vlln.parameters(), None)
-    vlln_dtype = vlln_param.dtype if vlln_param is not None else backbone_features.dtype
-    if backbone_features.dtype != vlln_dtype:
-        backbone_features = backbone_features.to(vlln_dtype)
-    backbone_features = self.vlln(backbone_features)
-    if hasattr(self, "vl_sa_engine") and self.vl_sa_engine is not None:
-        engine_dtype = self.vl_sa_engine.in_meta[0][2]
-        if backbone_features.dtype != engine_dtype:
-            backbone_features = backbone_features.to(engine_dtype)
-        self.vl_sa_engine.set_runtime_tensor_shape("hidden_states", backbone_features.shape)
-        backbone_features = self.vl_sa_engine(backbone_features)["output"]
-    else:
-        backbone_features = self.vl_self_attention(backbone_features)
+    backbone_features = _refine_vl_features(
+        self, backbone_output, getattr(self, "vl_sa_engine", None)
+    )
     vl_embs = backbone_features
 
     embodiment_id = action_input.embodiment_id
@@ -1120,6 +1219,9 @@ def action_head_tensorrt_forward(self, backbone_output, action_input, options=No
             dtype=aux_dtype,
             device=device,
         )
+    masks = strict_action_masks(self.config, action_input, actions, state_features.shape[1])
+    if masks is not None:
+        actions = actions * masks.action
 
     num_steps = self.num_inference_timesteps
     dt = 1.0 / num_steps
@@ -1146,6 +1248,8 @@ def action_head_tensorrt_forward(self, backbone_output, action_input, options=No
             pos_ids = torch.arange(action_features.shape[1], dtype=torch.long, device=device)
             pos_embs = self.position_embedding(pos_ids).unsqueeze(0).to(aux_dtype)
             action_features = action_features + pos_embs
+        if masks is not None:
+            action_features = action_features * masks.tokens.to(action_features.dtype)
 
         # Concatenate state + action embeddings
         sa_embs = torch.cat((state_features, action_features), dim=1).to(dit_dtype)
@@ -1156,18 +1260,23 @@ def action_head_tensorrt_forward(self, backbone_output, action_input, options=No
         self.dit_engine.set_runtime_tensor_shape("timestep", timesteps_tensor.shape)
 
         dit_kwargs = {}
-        if hasattr(backbone_output, "image_mask") and backbone_output.image_mask is not None:
+        # The plain DiT engine has no image or backbone mask inputs.
+        dit_inputs = {item[0] for item in self.dit_engine.in_meta}
+        if "image_mask" in dit_inputs and getattr(backbone_output, "image_mask", None) is not None:
             image_mask = backbone_output.image_mask
             self.dit_engine.set_runtime_tensor_shape("image_mask", image_mask.shape)
             dit_kwargs["image_mask"] = image_mask
 
         if (
-            hasattr(backbone_output, "backbone_attention_mask")
+            "backbone_attention_mask" in dit_inputs
             and backbone_output.backbone_attention_mask is not None
         ):
             bb_mask = backbone_output.backbone_attention_mask
             self.dit_engine.set_runtime_tensor_shape("backbone_attention_mask", bb_mask.shape)
             dit_kwargs["backbone_attention_mask"] = bb_mask
+        if masks is not None:
+            self.dit_engine.set_runtime_tensor_shape(HIDDEN_ATTENTION_MASK, masks.hidden.shape)
+            dit_kwargs[HIDDEN_ATTENTION_MASK] = masks.hidden
 
         model_output = self.dit_engine(sa_embs, vl_embs, timesteps_tensor, **dit_kwargs)["output"]
 
@@ -1176,9 +1285,13 @@ def action_head_tensorrt_forward(self, backbone_output, action_input, options=No
         self.action_decoder_engine.set_runtime_tensor_shape("embodiment_id", embodiment_id.shape)
         pred = self.action_decoder_engine(model_output, embodiment_id)["output"]
         pred_velocity = pred[:, -self.action_horizon :]
+        if masks is not None:
+            pred_velocity = pred_velocity * masks.action
 
         # Euler integration
         actions = actions + dt * pred_velocity
+        if masks is not None:
+            actions = actions * masks.action
 
     return BatchFeature(data={"action_pred": actions})
 
@@ -1375,10 +1488,14 @@ def _setup_n17_full_pipeline(policy, trt_engine_path):
     action_head._trt_optimization_runner = None
 
     # Load vl_self_attention TRT engine (if available)
-    vl_sa_engine_path = os.path.join(trt_engine_path, "vl_self_attention.engine")
-    if os.path.exists(vl_sa_engine_path):
+    vl_sa_engine_path = vl_self_attention_engine_path(
+        action_head, trt_engine_path, _load_engine_metadata(trt_engine_path)
+    )
+    if vl_sa_engine_path is not None:
         print(f"Loading VL Self-Attention engine: {vl_sa_engine_path}")
-        action_head.vl_sa_engine = Engine(vl_sa_engine_path)
+        vl_sa_engine = Engine(vl_sa_engine_path)
+        _validate_vl_attention_engine(vl_sa_engine, mask_vl_padding=action_head.mask_vl_padding)
+        action_head.vl_sa_engine = vl_sa_engine
         # Delete PyTorch module — TRT engine replaces it
         if hasattr(action_head, "vl_self_attention"):
             del action_head.vl_self_attention
@@ -1386,7 +1503,7 @@ def _setup_n17_full_pipeline(policy, trt_engine_path):
         print("  Deleted PyTorch vl_self_attention (replaced by TRT engine)")
     else:
         action_head.vl_sa_engine = None
-        print(f"  VL Self-Attention engine not found at {vl_sa_engine_path}, using PyTorch")
+        print("  No VL Self-Attention engine to load, using PyTorch")
 
     if hasattr(action_head, "model"):
         del action_head.model
@@ -1408,6 +1525,11 @@ def _setup_n17_full_pipeline(policy, trt_engine_path):
     dit_path = _engine_path(trt_engine_path, "dit")
     print(f"Loading DiT engine: {dit_path}")
     action_head.dit_engine = Engine(dit_path)
+    assert_dit_engine_matches_action_padding(
+        action_head.config,
+        {item[0] for item in action_head.dit_engine.in_meta},
+        "TensorRT mode n17_full_pipeline",
+    )
     action_head.action_decoder_engine = Engine(
         os.path.join(trt_engine_path, "action_decoder.engine")
     )
@@ -1521,6 +1643,11 @@ def _setup_action_head(policy, trt_engine_path):
     dit_path = _engine_path(trt_engine_path, "dit")
     print(f"Loading DiT engine: {dit_path}")
     action_head.dit_engine = Engine(dit_path)
+    assert_dit_engine_matches_action_padding(
+        action_head.config,
+        {item[0] for item in action_head.dit_engine.in_meta},
+        "TensorRT mode action_head",
+    )
     action_head.action_decoder_engine = Engine(
         os.path.join(trt_engine_path, "action_decoder.engine")
     )
@@ -1558,6 +1685,11 @@ def _setup_dit_only(policy, trt_engine_path):
                 break
     print(f"Loading DiT engine: {dit_path}")
     action_head.dit_engine = Engine(dit_path)
+    assert_dit_engine_matches_action_padding(
+        action_head.config,
+        {item[0] for item in action_head.dit_engine.in_meta},
+        "TensorRT mode dit_only",
+    )
 
     # Monkey-patch only the get_action method
     # We need a simpler forward that only replaces the DiT call
@@ -1572,10 +1704,15 @@ def _setup_dit_only(policy, trt_engine_path):
     ):
         """get_action_with_features with DiT replaced by TRT.
 
-        ``action_input``/``options`` are accepted (and unused) so the patched
-        method matches the ``Gr00tN1d7.get_action_with_features`` contract that
-        ``get_action`` calls with these keywords; the DiT-only path needs neither.
+        ``options`` is accepted (and unused) so the patched method matches the
+        ``Gr00tN1d7.get_action_with_features`` contract that ``get_action`` calls
+        with these keywords. ``action_input`` carries the strict-mode action mask.
         """
+        assert_plain_dit_sees_no_vl_padding(
+            action_head.config,
+            backbone_output.get("backbone_attention_mask", None),
+            "TensorRT DiT-only mode",
+        )
         vl_embs = backbone_features
         batch_size = vl_embs.shape[0]
         device = vl_embs.device
@@ -1586,6 +1723,11 @@ def _setup_dit_only(policy, trt_engine_path):
             dtype=vl_embs.dtype,
             device=device,
         )
+        masks = strict_action_masks(
+            action_head.config, action_input or {}, actions, state_features.shape[1]
+        )
+        if masks is not None:
+            actions = actions * masks.action
 
         dt = 1.0 / action_head.num_inference_timesteps
 
@@ -1602,6 +1744,8 @@ def _setup_dit_only(policy, trt_engine_path):
                 pos_ids = torch.arange(action_features.shape[1], dtype=torch.long, device=device)
                 pos_embs = action_head.position_embedding(pos_ids).unsqueeze(0)
                 action_features = action_features + pos_embs
+            if masks is not None:
+                action_features = action_features * masks.tokens.to(action_features.dtype)
 
             sa_embs = torch.cat((state_features, action_features), dim=1).to(engine_dtype)
 
@@ -1614,13 +1758,18 @@ def _setup_dit_only(policy, trt_engine_path):
             action_head.dit_engine.set_runtime_tensor_shape("timestep", timesteps_trt.shape)
 
             dit_kwargs = {}
-            if hasattr(backbone_output, "image_mask") and backbone_output.image_mask is not None:
+            # The plain DiT engine has no image or backbone mask inputs.
+            dit_inputs = {item[0] for item in action_head.dit_engine.in_meta}
+            if (
+                "image_mask" in dit_inputs
+                and getattr(backbone_output, "image_mask", None) is not None
+            ):
                 image_mask = backbone_output.image_mask
                 action_head.dit_engine.set_runtime_tensor_shape("image_mask", image_mask.shape)
                 dit_kwargs["image_mask"] = image_mask
 
             if (
-                hasattr(backbone_output, "backbone_attention_mask")
+                "backbone_attention_mask" in dit_inputs
                 and backbone_output.backbone_attention_mask is not None
             ):
                 bb_mask = backbone_output.backbone_attention_mask
@@ -1628,6 +1777,11 @@ def _setup_dit_only(policy, trt_engine_path):
                     "backbone_attention_mask", bb_mask.shape
                 )
                 dit_kwargs["backbone_attention_mask"] = bb_mask
+            if masks is not None:
+                action_head.dit_engine.set_runtime_tensor_shape(
+                    HIDDEN_ATTENTION_MASK, masks.hidden.shape
+                )
+                dit_kwargs[HIDDEN_ATTENTION_MASK] = masks.hidden
 
             model_output = action_head.dit_engine(
                 sa_embs, vl_embs_trt, timesteps_trt, **dit_kwargs
@@ -1637,7 +1791,11 @@ def _setup_dit_only(policy, trt_engine_path):
             # the model dtype (normally BF16).
             pred = action_head.action_decoder(model_output.to(action_features.dtype), embodiment_id)
             pred_velocity = pred[:, -action_head.action_horizon :]
+            if masks is not None:
+                pred_velocity = pred_velocity * masks.action
             actions = actions + dt * pred_velocity
+            if masks is not None:
+                actions = actions * masks.action
 
         return BatchFeature(
             data={

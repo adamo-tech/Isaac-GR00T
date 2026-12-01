@@ -44,6 +44,7 @@ from typing import Any, Optional
 from gr00t.data.dataset.lerobot_episode_loader import LeRobotEpisodeLoader
 from gr00t.data.dataset.sharded_single_step_dataset import extract_step_data
 from gr00t.data.types import MessageType
+from gr00t.deployment.action_padding import strict_action_masks
 from gr00t.policy.gr00t_policy import Gr00tPolicy, _rec_to_dtype
 import numpy as np
 import torch
@@ -278,7 +279,17 @@ def capture_calibration_batches(
 
                 if "vl_sa" in components:
                     hidden_states = action_head.vlln(backbone_output["backbone_features"])
-                    batches["vl_sa"].append(_to_cpu({"hidden_states": hidden_states}))
+                    vl_inputs = {"hidden_states": hidden_states}
+                    if action_head.mask_vl_padding:
+                        attention_mask = backbone_output.get("backbone_attention_mask")
+                        if attention_mask is None:
+                            attention_mask = torch.ones(
+                                hidden_states.shape[:2],
+                                dtype=torch.bool,
+                                device=hidden_states.device,
+                            )
+                        vl_inputs["attention_mask"] = attention_mask.bool()
+                    batches["vl_sa"].append(_to_cpu(vl_inputs))
 
                 if "dit" in components:
                     processed = action_head.process_backbone_output(backbone_output)
@@ -298,6 +309,9 @@ def capture_calibration_batches(
                         device=device,
                         dtype=state_features.dtype,
                     )
+                    masks = strict_action_masks(config, inputs, actions, state_features.shape[1])
+                    if masks is not None:
+                        actions = actions * masks.action
                     timestep = torch.randint(
                         0,
                         int(action_head.num_timestep_buckets),
@@ -312,6 +326,8 @@ def capture_calibration_batches(
                         )
                         pos_embs = action_head.position_embedding(pos_ids).unsqueeze(0)
                         action_features = action_features + pos_embs
+                    if masks is not None:
+                        action_features = action_features * masks.tokens.to(action_features.dtype)
 
                     batch = {
                         "sa_embs": torch.cat((state_features, action_features), dim=1),
@@ -322,6 +338,8 @@ def capture_calibration_batches(
                         batch["image_mask"] = processed["image_mask"]
                     if processed["backbone_attention_mask"] is not None:
                         batch["backbone_attention_mask"] = processed["backbone_attention_mask"]
+                    if masks is not None:
+                        batch["hidden_attention_mask"] = masks.hidden
                     batches["dit"].append(_to_cpu(batch))
 
     logger.info("Captured %d calibration batches per component.", len(step_indices))

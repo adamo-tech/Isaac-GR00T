@@ -15,15 +15,17 @@
 
 """Low-latency GR00T N1.7 inference for fixed-size cameras.
 
-One CUDA graph per instruction covers the whole model:
+One CUDA graph per instruction length bucket, all captured at load, covers the whole model:
   uint8 frames -> GPU preprocessing (gpu_preproc) -> ViT (TRT) -> image-token scatter -> LLM (TRT)
-  -> VLLN -> VL self-attention (TRT or PyTorch) -> state encoder -> 4 flow-matching steps -> normalized actions.
+  -> VLLN -> VL self-attention (PyTorch) -> state encoder -> 4 flow-matching steps -> normalized actions.
 
 Exact rewrites of the action head (same math as AlternateVLDiT):
   - cross-attention K/V of the VL tokens are computed once per call, not once per denoising step;
   - text-only / image-only cross-attention blocks gather their token subset instead of masking;
   - timestep embeddings, AdaLN scale/shift and output modulation are precomputed for the fixed schedule;
-  - instruction-dependent inputs (token ids, text embeddings, M-RoPE position ids) are cached.
+  - instructions are right-padded to the end of their 16-token length bucket and the padding is masked
+    out of the VL self-attention and the text cross-attention, so a new instruction only rewrites its
+    bucket's text embeddings and token mask.
 
 The ViT and LLM engines depend only on the (frozen) backbone, so every action-head fine-tune or
 LoRA of the same base model shares them. The action head runs in PyTorch (torch.compile) inside the
@@ -31,6 +33,7 @@ graph.
 """
 
 import numpy as np
+from runtime import cuda_graphs
 from scripts.deployment.trt.trt_torch import torch_type
 import tensorrt as trt
 import torch
@@ -39,6 +42,7 @@ import torch.nn.functional as F
 from .gpu_preproc import GpuImagePreprocessor
 
 RTC_RAMP_RATE = 3.0
+BUCKET_TOKEN_COUNT = 16
 
 
 def velocity_strengths(frozen_steps, overlap_steps):
@@ -110,8 +114,7 @@ class TrtRunner:
         """Bind input tensors and allocate fresh outputs.
 
         Returns (outputs, keepalive). A CUDA graph captured after this call bakes in these addresses, so
-        the caller must keep both alive for the graph's lifetime (rebinding for another graph must not
-        free them)."""
+        the caller must keep both alive for the graph's lifetime."""
         self.out, self._keep = {}, {}
         for n in self.inputs:
             x = inputs[n]
@@ -125,45 +128,8 @@ class TrtRunner:
             self.ctx.set_tensor_address(n, self.out[n].data_ptr())
         return self.out, self._keep
 
-    def use(self, io):
-        """Point the context back at buffers from an earlier bind() (for enqueues outside a graph)."""
-        out, keep = io
-        for n, x in keep.items():
-            self.ctx.set_input_shape(n, tuple(x.shape))
-            self.ctx.set_tensor_address(n, x.data_ptr())
-        for n, x in out.items():
-            self.ctx.set_tensor_address(n, x.data_ptr())
-        self.out = out
-
     def __call__(self):
         assert self.ctx.execute_async_v3(torch.cuda.current_stream().cuda_stream)
-        return self.out
-
-
-class TorchModuleRunner:
-    """Runs a torch module with TrtRunner's interface (persistent input/output buffers), so it is
-    captured in the CUDA graph like an engine enqueue and keeps reading the module's live weights."""
-
-    def __init__(self, module, compile_module=True):
-        self.module = (
-            torch.compile(module, mode="max-autotune-no-cudagraphs")
-            if compile_module
-            else module
-        )
-        self.inputs = ["hidden_states"]
-        self.out = {}
-
-    def bind(self, hidden_states):
-        self.x = hidden_states
-        self.out = {"output": torch.empty_like(hidden_states)}
-        return self.out, {"hidden_states": hidden_states}
-
-    def use(self, io):
-        self.out = io[0]
-        self.x = io[1]["hidden_states"]
-
-    def __call__(self):
-        self.out["output"].copy_(self.module(self.x))
         return self.out
 
 
@@ -219,20 +185,22 @@ class FastActionHead(torch.nn.Module):
         B, S, D = x.shape
         return x.view(B, S, self.heads, D // self.heads).transpose(1, 2)
 
-    def cross_kv(self, vl):
+    def cross_kv(self, vl, token_mask):
+        text_idx = self.text_idx[: vl.shape[1] - self.image_idx.shape[0]]
         subsets = {
-            "text": vl.index_select(1, self.text_idx),
-            "image": vl.index_select(1, self.image_idx),
+            "text": (vl.index_select(1, text_idx), token_mask.index_select(0, text_idx).view(1, 1, 1, -1)),
+            "image": (vl.index_select(1, self.image_idx), None),
         }
         kv = []
         for i, src in self.cross_src.items():
             a = self.blocks[i].attn1
-            enc = subsets[src]
+            enc, mask = subsets[src]
             k, v = self._heads(a.to_k(enc)), self._heads(a.to_v(enc))
             if src == "text":
                 torch._dynamo.mark_dynamic(k, 2)
                 torch._dynamo.mark_dynamic(v, 2)
-            kv.append((k, v))
+                torch._dynamo.mark_dynamic(mask, 3)
+            kv.append((k, v, mask))
         return kv
 
     def step(self, actions, state_features, kv, t: torch.Tensor, emb_id, velocity_strength):
@@ -249,10 +217,10 @@ class FastActionHead(torch.nn.Module):
             a = blk.attn1
             q = self._heads(a.to_q(h))
             if i % 2 == 1:
-                k, v = self._heads(a.to_k(h)), self._heads(a.to_v(h))
+                k, v, mask = self._heads(a.to_k(h)), self._heads(a.to_v(h)), None
             else:
-                k, v = kv[i // 2]
-            o = F.scaled_dot_product_attention(q, k, v, scale=a.scale)
+                k, v, mask = kv[i // 2]
+            o = F.scaled_dot_product_attention(q, k, v, attn_mask=mask, scale=a.scale)
             o = o.transpose(1, 2).reshape(x.shape)
             x = x + a.to_out[0](o)
             h = F.layer_norm(x, (D,), eps=blk.norm3.eps)
@@ -268,22 +236,10 @@ class FastActionHead(torch.nn.Module):
 class FastGr00t:
     """Drop-in fast path for Gr00tPolicy.get_action with fixed camera size and batch size 1."""
 
-    def __init__(
-        self,
-        policy,
-        engine_dir,
-        H=720,
-        W=1280,
-        compile_step=True,
-        vit_engine=None,
-        llm_engine=None,
-        vlsa_engine=None,
-    ):
-        """Engines default to build_engines.py's names for this H x W. With ``vlsa_engine=None`` the
-        VL self-attention runs in PyTorch inside the graph (same speed on an RTX 4090), so
-        fine-tunes of the action head, LoRA included, need no engine of their own."""
-        vit_engine = vit_engine or f"vit_bf16_{H}x{W}.engine"
-        llm_engine = llm_engine or f"llm_static_bf16_{H}x{W}.engine"
+    def __init__(self, policy, engine_dir, H=720, W=1280):
+        """Engines are the ones build_engines.py writes for this H x W. The VL self-attention runs in
+        PyTorch inside the graph, so fine-tunes of the action head, LoRA included, need no engine of
+        their own."""
         self.policy = policy
         self.tag = policy.embodiment_tag
         self.mc = policy.get_modality_config()
@@ -299,15 +255,9 @@ class FastGr00t:
         self.T = len(self.mc["video"].delta_indices)
         self.n_img = self.T * len(self.cams)
         self.preproc = GpuImagePreprocessor(proc, H, W)
-        self.vit = TrtRunner(f"{engine_dir}/{vit_engine}")
-        self.llm = TrtRunner(f"{engine_dir}/{llm_engine}")
+        self.vit = TrtRunner(f"{engine_dir}/vit_bf16_{H}x{W}.engine")
         # static LLM export: dense deepstack inputs, no data-dependent ops -> fully capturable
-        self.llm_static = "visual_pos_masks" not in self.llm.inputs
-        self.vlsa = (
-            TrtRunner(f"{engine_dir}/{vlsa_engine}")
-            if vlsa_engine
-            else TorchModuleRunner(self.ah.vl_self_attention, compile_module=compile_step)
-        )
+        self.llm = TrtRunner(f"{engine_dir}/llm_static_bf16_{H}x{W}.engine")
         self.emb_id = torch.tensor(
             [proc.embodiment_id_mapping[self.tag.value]], device="cuda", dtype=torch.long
         )
@@ -324,11 +274,28 @@ class FastGr00t:
         self.prefix_mask = torch.zeros_like(self.noise, dtype=torch.bool)
         self.velocity_strength = torch.ones_like(self.noise)
         self.gen = torch.Generator(device="cuda").manual_seed(0)
-        self.compile_step = compile_step
-        self.graphs = {}
+        _, self.grid = self.preproc(self.frames)
+        maximum_length = self.llm.engine.get_tensor_profile_shape("inputs_embeds", 0)[2][1]
+        self.instructions = {}
+        self.empty_ids = self._token_ids("")
+        image_mask = self._pad(self.empty_ids, maximum_length)[0] == self.backbone.model.config.image_token_id
+        self.fah = FastActionHead(self.ah, (~image_mask).nonzero().squeeze(1), image_mask.nonzero().squeeze(1))
+        self.step = torch.compile(self.fah.step, mode="max-autotune-no-cudagraphs")
+        self.vl_self_attention = torch.compile(self.ah.vl_self_attention, mode="max-autotune-no-cudagraphs")
+        pv_shape = (
+            self.grid.prod(1).sum().item(),
+            self.vit.engine.get_tensor_shape("pixel_values")[-1],
+        )
+        self.pv = torch.zeros(pv_shape, dtype=self.vit.dtype("pixel_values"), device="cuda")
+        self.vit.bind(pixel_values=self.pv)
+        self.out = torch.zeros_like(self.noise)
+        shortest_length = cuda_graphs.bucketed(self.empty_ids.shape[1], BUCKET_TOKEN_COUNT)
+        lengths = [*range(shortest_length, maximum_length, BUCKET_TOKEN_COUNT), maximum_length]
+        self.pool = torch.cuda.graph_pool_handle()
+        self.graphs = {length: self._build(length) for length in reversed(lengths)}
 
     # ---------- instruction-dependent constants ----------
-    def _prepare_instruction(self, instruction):
+    def _token_ids(self, instruction):
         proc = self.proc
         lang = instruction
         if proc.formalize_language:
@@ -346,146 +313,93 @@ class FastGr00t:
             }
         ]
         text = proc.processor.apply_chat_template(conv, tokenize=False, add_generation_prompt=False)
-        pv, grid = self.preproc(self.frames)
         # expand image pads using the true grid (tokens per image = t*h*w / merge^2)
         merge = proc.processor.image_processor.merge_size
-        n_tok = int(grid[0].prod()) // (merge * merge)
+        n_tok = int(self.grid[0].prod()) // (merge * merge)
         text = text.replace("<|image_pad|>", "<|placeholder|>" * n_tok).replace(
             "<|placeholder|>", "<|image_pad|>"
         )
-        ids = proc.processor.tokenizer([text], return_tensors="pt")["input_ids"].cuda()
-        inner = self.backbone.model.model
-        image_token_id = self.backbone.model.config.image_token_id
-        attn = torch.ones_like(ids)
-        pos_ids, _ = inner.get_rope_index(
-            ids, grid.cuda(), video_grid_thw=None, attention_mask=attn
-        )
-        img_mask = ids[0] == image_token_id
+        return proc.processor.tokenizer([text], return_tensors="pt")["input_ids"].cuda()
+
+    def _pad(self, ids, length):
+        return F.pad(ids, (0, length - ids.shape[1]), value=self.proc.processor.tokenizer.pad_token_id)
+
+    def _embed(self, ids, length):
         with torch.no_grad():
-            text_embeds = inner.get_input_embeddings()(ids).to(self.dtype)
-        c = {
-            "ids": ids,
-            "attn": attn.to(torch.int64).contiguous(),
-            "pos_ids": pos_ids.to(torch.int64).contiguous(),
-            "vis_mask": img_mask[None].contiguous(),
-            "text_embeds": text_embeds.contiguous(),
-            "image_pos": img_mask.nonzero().squeeze(1),
-            "text_idx": (~img_mask).nonzero().squeeze(1),
-            "grid": grid,
-            "inputs_embeds": text_embeds.clone().contiguous(),
-        }
-        return c
+            text_embeds = self.backbone.model.model.get_input_embeddings()(self._pad(ids, length)).to(self.dtype)
+        return text_embeds, torch.arange(length, device="cuda") < ids.shape[1]
+
+    def _prepare_instruction(self, instruction):
+        ids = self._token_ids(instruction)
+        length = min((length for length in self.graphs if length >= ids.shape[1]), default=None)
+        if length is None:
+            raise ValueError(f"Instruction token length {ids.shape[1]} exceeds max engine length {max(self.graphs)}")
+        return length, *self._embed(ids, length)
 
     # ---------- the captured computation ----------
-    def _forward(self, c, fah):
+    def _forward(self, c):
         self._part_a(c)
         self.llm()
-        self._part_b(c, fah)
+        self._part_b(c)
 
     def _part_a(self, c):
         pv, _ = self.preproc(self.frames)
-        c["pv"].copy_(pv)
+        self.pv.copy_(pv)
         vit = self.vit()
         img = vit["image_embeds"].to(self.dtype)
         ds = vit["deepstack_features"].to(self.dtype)
-        if self.llm_static:
-            for i in range(ds.shape[0]):
-                c["ds_dense"][i, 0].index_copy_(0, c["image_pos"], ds[i])
-        else:
-            c["ds"].copy_(ds)
+        for i in range(ds.shape[0]):
+            c["ds_dense"][i, 0].index_copy_(0, self.fah.image_idx, ds[i])
         emb = c["inputs_embeds"]
         emb.copy_(c["text_embeds"])
-        emb[0].index_copy_(0, c["image_pos"], img)
+        emb[0].index_copy_(0, self.fah.image_idx, img)
 
-    def _part_b(self, c, fah):
+    def _part_b(self, c):
         feats = self.llm.out["embeddings"]
-        c["vlsa_in"].copy_(self.ah.vlln(feats.to(self.dtype)))
-        vl = self.vlsa()["output"]
+        self_attention_input = self.ah.vlln(feats.to(self.dtype))
+        self_attention_mask = c["token_mask"][None]
+        torch._dynamo.mark_dynamic(self_attention_input, 1)
+        torch._dynamo.mark_dynamic(self_attention_mask, 1)
+        vl = self.vl_self_attention(self_attention_input, attention_mask=self_attention_mask)
         state_features = self.ah.state_encoder(self.state, self.emb_id)
-        kv = fah.cross_kv(vl)
+        kv = self.fah.cross_kv(vl, c["token_mask"])
         actions = torch.where(self.prefix_mask, self.prefix, self.noise)
-        for t in range(fah.n_steps):
-            actions = c["step"](
-                actions, state_features, kv, fah.step_indices[t : t + 1], self.emb_id, self.velocity_strength
+        for t in range(self.fah.n_steps):
+            actions = self.step(
+                actions, state_features, kv, self.fah.step_indices[t : t + 1], self.emb_id, self.velocity_strength
             )
-        c["out"].copy_(actions)
+        self.out.copy_(actions)
 
-    def _build(self, instruction):
-        c = self._prepare_instruction(instruction)
-        fah = FastActionHead(self.ah, c["text_idx"], c["image_pos"])
-        c["fah"] = fah
-        c["step"] = (
-            torch.compile(fah.step, mode="max-autotune-no-cudagraphs")
-            if self.compile_step
-            else fah.step
+    def _build(self, length):
+        ids = self._pad(self.empty_ids, length)
+        attn = torch.ones_like(ids)
+        pos_ids, _ = self.backbone.model.model.get_rope_index(
+            ids, self.grid.cuda(), video_grid_thw=None, attention_mask=attn
         )
-        pv_shape = (
-            c["grid"].prod(1).sum().item(),
-            self.vit.engine.get_tensor_shape("pixel_values")[-1],
-        )
-        c["pv"] = torch.zeros(pv_shape, dtype=self.vit.dtype("pixel_values"), device="cuda")
-        c["vit_io"] = self.vit.bind(pixel_values=c["pv"])
+        text_embeds, token_mask = self._embed(self.empty_ids, length)
+        c = {
+            "attn": attn.to(torch.int64).contiguous(),
+            "pos_ids": pos_ids.to(torch.int64).contiguous(),
+            "text_embeds": text_embeds.contiguous(),
+            "token_mask": token_mask,
+            "inputs_embeds": text_embeds.clone().contiguous(),
+        }
         n_ds = self.vit.out["deepstack_features"].shape[0]
-        c["ds"] = torch.zeros(
-            self.vit.out["deepstack_features"].shape, dtype=self.dtype, device="cuda"
-        )
         llm_in = dict(
             inputs_embeds=c["inputs_embeds"],
             attention_mask=c["attn"],
             position_ids=c["pos_ids"],
-            visual_pos_masks=c["vis_mask"],
         )
-        S = c["ids"].shape[1]
-        if self.llm_static:
-            # zeros at non-visual positions are never written, so the dense add is exact
-            c["ds_dense"] = torch.zeros(
-                (n_ds, 1, S, c["inputs_embeds"].shape[-1]), dtype=self.dtype, device="cuda"
-            )
-            for i in range(n_ds):
-                llm_in[f"deepstack_{i}"] = c["ds_dense"][i]
-        else:
-            for i in range(n_ds):
-                llm_in[f"deepstack_{i}"] = c["ds"][i]
+        # zeros at non-visual positions are never written, so the dense add is exact
+        c["ds_dense"] = torch.zeros(
+            (n_ds, 1, length, c["inputs_embeds"].shape[-1]), dtype=self.dtype, device="cuda"
+        )
+        for i in range(n_ds):
+            llm_in[f"deepstack_{i}"] = c["ds_dense"][i]
         c["llm_io"] = self.llm.bind(**{k: v for k, v in llm_in.items() if k in self.llm.inputs})
-        S = c["ids"].shape[1]
-        c["vlsa_in"] = torch.zeros(
-            (1, S, self.ah.vlln.normalized_shape[0]), dtype=self.dtype, device="cuda"
-        )
-        torch._dynamo.mark_dynamic(c["vlsa_in"], 1)
-        c["vlsa_io"] = self.vlsa.bind(hidden_states=c["vlsa_in"])
-        c["out"] = torch.zeros_like(self.noise)
-        side = torch.cuda.Stream()
-        side.wait_stream(torch.cuda.current_stream())
-        with torch.cuda.stream(side), torch.inference_mode():
-            for _ in range(3):
-                self._forward(c, fah)
-        torch.cuda.current_stream().wait_stream(side)
-        if self.llm_static:
-            g = torch.cuda.CUDAGraph()
-            with torch.cuda.graph(g, capture_error_mode="thread_local"), torch.inference_mode():
-                self._forward(c, fah)
-            c["graph"] = g
-            return c
-        # The stock LLM engine is not stream-capturable (data-dependent shapes in the deepstack
-        # injection), so it is enqueued between two graphs; nothing waits on the host in between.
-        ga, gb = torch.cuda.CUDAGraph(), torch.cuda.CUDAGraph()
-        with torch.cuda.graph(ga, capture_error_mode="thread_local"), torch.inference_mode():
-            self._part_a(c)
         with torch.inference_mode():
-            self.llm()
-        with torch.cuda.graph(gb, capture_error_mode="thread_local"), torch.inference_mode():
-            self._part_b(c, fah)
-        c["graph_a"], c["graph_b"] = ga, gb
+            c["graph"], _ = cuda_graphs.capture(lambda: self._forward(c), self.pool)
         return c
-
-    def replay(self, c):
-        if "graph" in c:
-            c["graph"].replay()
-            return
-        c["graph_a"].replay()
-        self.llm.use(c["llm_io"])
-        self.llm()
-        c["graph_b"].replay()
 
     # ---------- public API ----------
     def set_frames(self, frames_by_cam):
@@ -497,16 +411,19 @@ class FastGr00t:
                 i += 1
 
     def infer_normalized(self, state_normalized, instruction, noise=None):
-        if instruction not in self.graphs:
-            self.graphs[instruction] = self._build(instruction)
-        c = self.graphs[instruction]
+        if instruction not in self.instructions:
+            self.instructions[instruction] = self._prepare_instruction(instruction)
+        length, text_embeds, token_mask = self.instructions[instruction]
+        c = self.graphs[length]
+        c["text_embeds"].copy_(text_embeds)
+        c["token_mask"].copy_(token_mask)
         self.state.copy_(state_normalized, non_blocking=True)
         if noise is None:
             self.noise.normal_(generator=self.gen)
         else:
             self.noise.copy_(noise)
-        self.replay(c)
-        return c["out"]
+        c["graph"].replay()
+        return self.out
 
     def get_action(self, observation, action_prefix=None, inference_delay=0):
         """Same observation / return format as Gr00tPolicy.get_action (batch size 1)."""

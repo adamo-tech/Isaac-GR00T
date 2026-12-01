@@ -37,6 +37,7 @@ from __future__ import annotations
 
 import contextlib
 import gc
+import importlib
 import io
 import logging
 import os
@@ -78,6 +79,15 @@ COSINE_THRESHOLD = 0.99
 # cosine comparison remains a valid accuracy check.
 _TRUNCATED_DIT_BLOCKS = 2
 
+# Each case re-exports ONNX and rebuilds every engine (1-6 min on Orin/Thor), and
+# each device has a single CI runner, so MR pipelines only run the optimized full
+# pipeline and the action-head NVFP4 smoke. The nightly device pipeline sets
+# TRT_PIPELINE_FULL_MATRIX=1 for the rest.
+_full_matrix_only = pytest.mark.skipif(
+    os.getenv("TRT_PIPELINE_FULL_MATRIX") != "1",
+    reason="runs in the nightly device pipeline; set TRT_PIPELINE_FULL_MATRIX=1 to run",
+)
+
 
 @contextlib.contextmanager
 def _truncated_policy():
@@ -111,15 +121,47 @@ def _release_cuda_memory():
 @pytest.mark.parametrize(
     "export_mode,execution_profile,quantization,batch_size",
     [
-        pytest.param("dit_only", "baseline", "none", 1, id="dit-only"),
-        pytest.param("action_head", "baseline", "none", 1, id="action-head-baseline"),
-        pytest.param("action_head", "optimized", "none", 1, id="action-head-optimized"),
+        pytest.param("dit_only", "baseline", "none", 1, id="dit-only", marks=_full_matrix_only),
+        pytest.param(
+            "action_head",
+            "baseline",
+            "none",
+            1,
+            id="action-head-baseline",
+            marks=_full_matrix_only,
+        ),
+        pytest.param(
+            "action_head",
+            "optimized",
+            "none",
+            1,
+            id="action-head-optimized",
+            marks=_full_matrix_only,
+        ),
         pytest.param("action_head", "optimized", "mixed_nvfp4", 1, id="action-head-nvfp4"),
-        pytest.param("full_pipeline", "baseline", "none", 1, id="full-baseline-bs1"),
-        pytest.param("full_pipeline", "baseline", "none", 2, id="full-baseline-bs2"),
+        pytest.param(
+            "full_pipeline", "baseline", "none", 1, id="full-baseline-bs1", marks=_full_matrix_only
+        ),
+        pytest.param(
+            "full_pipeline", "baseline", "none", 2, id="full-baseline-bs2", marks=_full_matrix_only
+        ),
         pytest.param("full_pipeline", "optimized", "none", 1, id="full-optimized-bs1"),
-        pytest.param("full_pipeline", "optimized", "none", 2, id="full-optimized-bs2"),
-        pytest.param("full_pipeline", "optimized", "mixed_nvfp4", 1, id="full-nvfp4"),
+        pytest.param(
+            "full_pipeline",
+            "optimized",
+            "none",
+            2,
+            id="full-optimized-bs2",
+            marks=_full_matrix_only,
+        ),
+        pytest.param(
+            "full_pipeline",
+            "optimized",
+            "mixed_nvfp4",
+            1,
+            id="full-nvfp4",
+            marks=_full_matrix_only,
+        ),
     ],
 )
 def test_trt_pipeline(
@@ -250,18 +292,20 @@ def _verify_runtime_mode(
     ]
     record_property(f"public_command_{label}", "python -m " + " ".join(command))
     output = io.StringIO()
-    # Use module execution to preserve the verifier's relative imports.
+    # A normal import preserves relative imports and registers VerifyConfig's
+    # module for tyro/inspect source lookup; runpy leaves it unregistered.
     try:
         with contextlib.redirect_stdout(output), _truncated_policy():
             monkeypatch.setattr(sys, "argv", command)
-            runpy.run_module("scripts.deployment.trt.verify_n1d7_trt", run_name="__main__")
+            verifier = importlib.import_module("scripts.deployment.trt.verify_n1d7_trt")
+            cosine = verifier.main()
     finally:
         # Preserve diagnostics even when a dtype/shape boundary raises.
         Path(engine_dir).parent.joinpath(f"verify-{label}.log").write_text(output.getvalue())
-    log = output.getvalue()
-    matches = re.findall(r"Cosine Similarity:\s*([0-9.]+)", log)
-    assert matches, f"{label}: verifier must report final-action cosine"
-    _assert_action_cosine(float(matches[-1]), label, record_property)
+    # Pytest's live logging can resume FD capture while the verifier runs and
+    # replace redirect_stdout's stream. Check the verifier's numerical result;
+    # console formatting/capture must not determine whether inference is correct.
+    _assert_action_cosine(cosine, label, record_property)
 
 
 # ---------------------------------------------------------------------------

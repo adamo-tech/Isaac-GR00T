@@ -1,7 +1,7 @@
 # FastGr00t: low-latency GR00T N1.7 inference (with merged LoRA)
 
 The whole policy, from uint8 camera frames to normalized actions, runs as **one CUDA graph** per
-instruction:
+16-token instruction length bucket, all captured at load:
 
 GPU image preprocessing → bf16 ViT (TRT) → image-token scatter → bf16 LLM (TRT) → VLLN →
 VL self-attention → state encoder → 4 flow-matching steps (torch.compile).
@@ -28,7 +28,9 @@ DiT steps ~9.7 ms.
 - **Action head rewrite** (`FastActionHead`, same math as `AlternateVLDiT`): cross-attention K/V
   once per call instead of once per step, text/image blocks gather their tokens instead of masking,
   timestep embeddings and AdaLN/output modulations precomputed, `torch.compile` (max-autotune).
-- Instruction tokens, text embeddings and M-RoPE position ids are cached per instruction;
+- Instructions are right-padded to the end of their 16-token length bucket, with the padding
+  masked out of the VL self-attention and the text cross-attention, so a new instruction only
+  rewrites its bucket's text embeddings and token mask;
   relative→absolute action decoding is vectorized.
 
 ## LoRA
@@ -39,7 +41,7 @@ LoRA adapters trained with `adamo_model/lora.py` (a `save_weights` directory of 
 - they are **merged** into the action-head weights at load (`adamo_model.lora.load_lora_policy`),
   and inference costs exactly what the base model costs;
 - the ViT and LLM engines are shared by every LoRA of the same base model, and the VL
-  self-attention runs in PyTorch inside the graph by default, so a LoRA needs no engine of its own.
+  self-attention runs in PyTorch inside the graph, so a LoRA needs no engine of its own.
 
 `model_path` must hold the base weights the LoRA was trained from **and** the embodiment's
 processor files. A LoRA save has only the processor files; `adamo_model.lora.assemble_model_dir`
@@ -66,7 +68,7 @@ fast = FastGr00t(policy, "trt_fast/engines", H=224, W=224)
 action = fast.get_action(observation)   # same observation/return format as Gr00tPolicy.get_action
 ```
 
-The first call for a new instruction compiles and captures the graph; later calls replay it.
+The constructor compiles and captures one graph per length bucket; every instruction replays its bucket's graph.
 Frames must have the size the engines were built for, and batch size is 1.
 
 `adamo_model`'s policy drives robots over Adamo with this path.
