@@ -1,4 +1,3 @@
-import hashlib
 import json
 from pathlib import Path
 import tempfile
@@ -8,6 +7,7 @@ import gr00t.model
 from gr00t.policy.gr00t_policy import Gr00tPolicy
 from peft.tuners.lora import LoraLayer
 from runtime import model_storage
+from runtime.compile_cache import CompileCache
 from runtime.embodiment import action_parts
 from safetensors.torch import load_file
 from scripts.deployment import fast
@@ -16,7 +16,6 @@ from scripts.deployment.fast.fast_gr00t import FastGr00t
 import tensorrt
 import torch
 from torch import nn
-from torch._dynamo.utils import counters
 from torch._inductor.runtime.triton_heuristics import (
     CachingAutotuner,
     check_autotune_cache,
@@ -28,8 +27,7 @@ from adamo_model.lora import ADAPTER, ADAPTER_CONFIG_FILE, ADAPTER_FILE, LoraSet
 
 
 ENGINES = model_storage.CACHE_PATH / "gr00t" / "engines"
-COMPILE_CACHE = model_storage.CACHE_PATH / "gr00t" / "compile_cache"
-GRAPH_SOURCES = (Path(gr00t.model.__file__).parent, Path(fast.__file__).parent)
+COMPILE_CACHE = CompileCache("gr00t", [Path(gr00t.model.__file__).parent, Path(fast.__file__).parent])
 
 
 PROCESSOR_FILES = ("processor_config.json", "statistics.json", "embodiment_id.json")
@@ -55,26 +53,6 @@ def recheck_autotune_cache(self, reload_kernel_from_src):
 
 
 CachingAutotuner.recheck_autotune_cache = recheck_autotune_cache
-
-
-def compile_cache_directory():
-    paths = sorted(path for directory in GRAPH_SOURCES for path in directory.rglob("*.py"))
-    sources = b"".join(path.read_bytes() for path in paths)
-    digest = hashlib.sha256(sources).hexdigest()[:16]
-    return COMPILE_CACHE / torch.cuda.get_device_name() / torch.__version__ / digest
-
-
-def load_compile_cache():
-    for path in compile_cache_directory().glob("*.bin"):
-        torch.compiler.load_cache_artifacts(path.read_bytes())
-
-
-def save_compile_cache():
-    directory = compile_cache_directory()
-    directory.mkdir(parents=True, exist_ok=True)
-    partial = directory / f"{uuid.uuid4().hex}.partial"
-    partial.write_bytes(torch.compiler.save_cache_artifacts()[0])
-    partial.rename(partial.with_suffix(".bin"))
 
 
 def assemble_model_dir(base_directory: Path, processor_directory: Path, directory: Path) -> Path:
@@ -130,21 +108,12 @@ class Gr00tN17Policy:
         self.action_sizes = mapping["action_sizes"]
         self.parts = mapping["embodiment"]
         self.refill_step_index = mapping["action_horizon"] // 2
-        self.saved_miss_count = 0
 
     def infer(self, observation, task, prefix=None, inference_delay=0, real_time_chunking=True):
-        action_prefix = (
-            None
-            if prefix is None or len(prefix) == 0 or not real_time_chunking
-            else {name: prefix[:, start:end] for name, (start, end) in embodiment.ranges(action_parts(self.parts)).items()}
-        )
+        action_prefix = None if prefix is None or not real_time_chunking else {name: prefix[:, start:end] for name, (start, end) in embodiment.ranges(action_parts(self.parts)).items()}
         actions = self.fast.get_action(
             embodiment.gr00t_observation(observation, task, self.mapping["images"], self.parts), action_prefix, inference_delay
         )
-        miss_count = counters["inductor"]["fxgraph_cache_miss"]
-        if miss_count > self.saved_miss_count:
-            save_compile_cache()
-            self.saved_miss_count = miss_count
         return embodiment.robot_actions(actions, self.parts)
 
 
@@ -181,16 +150,12 @@ def load(policy):
         embodiment.base_checkpoint(), weights, Path(tempfile.mkdtemp())
     )
     gr00t_policy = load_lora_policy(model_directory, weights, embodiment.EMBODIMENT_TAG.value)
-    load_compile_cache()
+    COMPILE_CACHE.load()
     fast = FastGr00t(
         gr00t_policy,
         str(engine_directory(model_directory, len(mapping["images"]))),
         H=embodiment.IMAGE_SIZE,
         W=embodiment.IMAGE_SIZE,
     )
-    gr00t = Gr00tN17Policy(fast, mapping)
-    miss_count = counters["inductor"]["fxgraph_cache_miss"]
-    if miss_count:
-        save_compile_cache()
-        gr00t.saved_miss_count = miss_count
-    return gr00t
+    COMPILE_CACHE.save_new()
+    return Gr00tN17Policy(fast, mapping)

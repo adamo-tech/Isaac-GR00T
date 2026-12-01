@@ -108,16 +108,16 @@ def main(cfg: Config) -> None:
 
     compare("fast vs eager")
     c = fast.graphs[fast.instructions[instruction][0]]
-    print("graph replay:     ", bench(lambda: fast.replay(c), cfg.iters))
-    fah = c["fah"]
+    print("graph replay:     ", bench(c["graph"].replay, cfg.iters))
+    fah = fast.fah
     with torch.inference_mode():
         state_features = ah.state_encoder(fast.state, fast.emb_id)
-        vl = c["vl_self_attention"](ah.vlln(c["llm_io"][0]["embeddings"].to(fast.dtype)), attention_mask=c["token_mask"][None, None])
+        vl = fast.vl_self_attention(ah.vlln(c["llm_io"][0]["embeddings"].to(fast.dtype)), attention_mask=c["token_mask"][None])
         kv = fah.cross_kv(vl, c["token_mask"])
         actions = fast.noise.clone()
         step_graph = torch.cuda.CUDAGraph()
         with torch.cuda.graph(step_graph):
-            c["step"](actions, state_features, kv, fah.step_indices[:1], fast.emb_id, fast.velocity_strength)
+            fast.step(actions, state_features, kv, fah.step_indices[:1], fast.emb_id, fast.velocity_strength)
     print("one flow step:    ", bench(step_graph.replay, cfg.iters))
     print("get_action (numpy):", bench(lambda: fast.get_action(obs), cfg.iters))
 
