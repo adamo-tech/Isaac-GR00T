@@ -16,6 +16,7 @@
 """CPU checks for quantized artifact contracts and export graph transformations."""
 
 import ast
+import logging
 import os
 from pathlib import Path
 import subprocess
@@ -224,19 +225,103 @@ def test_cached_dit_matches_masked_alternating_attention(batch_size, monkeypatch
     torch.testing.assert_close(actual, expected, rtol=1e-4, atol=1e-5)
 
 
-@pytest.mark.parametrize(
-    "export_mode,engine_present,expect_loaded",
-    [("action_head", True, False), ("full_pipeline", True, True), ("full_pipeline", False, False)],
-)
-def test_optimized_action_head_ignores_stale_vl_engine(
+def test_dit_export_attention_masks_use_a_finite_floor(monkeypatch):
+    """Both exported DiT attention paths mask padding with finfo.min, never -inf.
+
+    CPU math attention softmaxes a -inf row safely, so the masks are checked directly.
+    """
+    pytest.importorskip("tree", reason="Full model dependencies are unavailable on this host")
+    from gr00t.model.modules.dit import AlternateVLDiT
+    from trt.export_onnx_n1d7 import (
+        CachedCrossKVDiT,
+        DiTCrossKV,
+        _patch_dit_attn_for_export,
+        _unpatch_dit_attn,
+    )
+
+    monkeypatch.setenv("GR00T_DIT_SDPA_MODE", "math")
+    torch.manual_seed(17)
+    dit = AlternateVLDiT(
+        num_attention_heads=2,
+        attention_head_dim=8,
+        output_dim=6,
+        num_layers=4,
+        dropout=0,
+        final_dropout=False,
+        interleave_self_attention=True,
+        cross_attention_dim=12,
+    ).eval()
+    actions = torch.randn(2, 5, 16)
+    context = torch.randn(2, 7, 12)
+    context_mask = torch.tensor([[True] * 5 + [False] * 2, [False] * 7])
+    image_mask = context_mask & torch.tensor([True] * 3 + [False] * 4)
+    timestep = torch.zeros(2)
+    with torch.inference_mode():
+        expected = dit(
+            actions[:1],
+            context[:1],
+            timestep[:1],
+            image_mask=image_mask[:1],
+            backbone_attention_mask=context_mask[:1],
+        )
+        masks = []
+        attention = nn.functional.scaled_dot_product_attention
+
+        def recording_attention(*args, attn_mask=None, **kwargs):
+            if attn_mask is not None:
+                masks.append(attn_mask)
+            return attention(*args, attn_mask=attn_mask, **kwargs)
+
+        monkeypatch.setattr(nn.functional, "scaled_dot_product_attention", recording_attention)
+        handles = _patch_dit_attn_for_export(dit)
+        try:
+            patched = dit(
+                actions,
+                context,
+                timestep,
+                image_mask=image_mask,
+                backbone_attention_mask=context_mask,
+            )
+        finally:
+            _unpatch_dit_attn(handles)
+        temb = dit.timestep_encoder(timestep)
+        modulations = torch.stack(
+            [b.norm1.linear(b.norm1.silu(temb)) for b in dit.transformer_blocks]
+        )
+        output_modulation = dit.proj_out_1(nn.functional.silu(temb))
+        keys, values = DiTCrossKV(dit)(context)
+        patched_masks = len(masks)
+        cached = CachedCrossKVDiT(dit)(
+            actions, keys, values, modulations, output_modulation, image_mask, context_mask
+        )
+    assert 0 < patched_masks < len(masks)
+    for mask in masks:
+        assert torch.isfinite(mask).all()
+        assert mask.min() == torch.finfo(mask.dtype).min
+    for actual in (patched, cached):
+        torch.testing.assert_close(actual[:1], expected, rtol=1e-4, atol=1e-5)
+
+
+def _strict_head(strict):
+    return SimpleNamespace(
+        mask_vl_padding=strict, config=SimpleNamespace(strict_vl_padding_mask=strict)
+    )
+
+
+def _construct_optimized_runner(
+    tmp_path,
     export_mode,
     engine_present,
-    expect_loaded,
-    tmp_path,
+    action_head,
+    vl_self_attention_exported=None,
+    engine_has_mask=None,
+    closed=None,
 ):
-    """A reused bundle must not replace PyTorch VL attention in action-head mode."""
-    # Execute the real constructor with engine loading stubbed so this regression
-    # runs in CPU CI, without importing CUDA-only TensorRT runtime dependencies.
+    """Run the real runner constructor with engine loading stubbed.
+
+    This keeps the regressions in CPU CI, without importing CUDA-only TensorRT
+    runtime dependencies. Returns the runner, the loaded paths, and the VL engine path.
+    """
     source = Path(_DEPLOY_DIR) / "trt" / "trt_model_forward.py"
     tree = ast.parse(source.read_text())
     runner = next(
@@ -249,12 +334,19 @@ def test_optimized_action_head_ignores_stale_vl_engine(
         for node in runner.body
         if isinstance(node, ast.FunctionDef) and node.name == "__init__"
     )
+    engine_path = next(
+        node
+        for node in tree.body
+        if isinstance(node, ast.FunctionDef) and node.name == "vl_self_attention_engine_path"
+    )
     metadata = {
         "optimized_action_head": True,
         "dit_precision": "bf16",
         "action_head_format_version": 1,
         "export_mode": export_mode,
     }
+    if vl_self_attention_exported is not None:
+        metadata["vl_self_attention_exported"] = vl_self_attention_exported
     artifacts = OptimizationArtifacts.from_metadata(str(tmp_path), metadata, artifact_kind="engine")
     Path(artifacts.cross_kv).touch()
     Path(artifacts.constants).touch()
@@ -262,23 +354,90 @@ def test_optimized_action_head_ignores_stale_vl_engine(
     if engine_present:
         vl_engine.touch()
     loaded = []
+    closed = [] if closed is None else closed
 
     def load_engine(path):
         loaded.append(path)
-        return SimpleNamespace(path=path)
+        strict = action_head.config.strict_vl_padding_mask
+        has_mask = strict if engine_has_mask is None else engine_has_mask
+        in_meta = [("hidden_states", (), torch.bfloat16)]
+        if has_mask:
+            in_meta.append(("attention_mask", (), torch.bool))
+        return SimpleNamespace(path=path, in_meta=in_meta, close=lambda: closed.append(path))
 
+    mask_validator = next(
+        node
+        for node in tree.body
+        if isinstance(node, ast.FunctionDef) and node.name == "_validate_vl_attention_engine"
+    )
     scope = {
         "os": os,
+        "logger": logging.getLogger(__name__),
         "OptimizationArtifacts": OptimizationArtifacts,
         "ACTION_HEAD_FORMAT_VERSION": 1,
         "GraphSafeEngine": load_engine,
     }
-    exec(compile(ast.Module(body=[constructor], type_ignores=[]), str(source), "exec"), scope)
+    exec(
+        compile(
+            ast.Module(body=[engine_path, mask_validator, constructor], type_ignores=[]),
+            str(source),
+            "exec",
+        ),
+        scope,
+    )
     runtime = SimpleNamespace(
         _validate_interfaces=lambda: None,
         _load_constants=lambda path: {},
         _make_position_embeddings=lambda: None,
     )
-    scope["__init__"](runtime, object(), str(tmp_path), metadata, str(tmp_path / "dit_bf16.engine"))
+    scope["__init__"](
+        runtime, action_head, str(tmp_path), metadata, str(tmp_path / "dit_bf16.engine")
+    )
+    return runtime, loaded, vl_engine
+
+
+@pytest.mark.parametrize(
+    "export_mode,engine_present,expect_loaded",
+    [("action_head", True, False), ("full_pipeline", True, True), ("full_pipeline", False, False)],
+)
+def test_optimized_action_head_ignores_stale_vl_engine(
+    export_mode,
+    engine_present,
+    expect_loaded,
+    tmp_path,
+):
+    """A reused bundle must not replace PyTorch VL attention in action-head mode."""
+    runtime, loaded, vl_engine = _construct_optimized_runner(
+        tmp_path, export_mode, engine_present, _strict_head(False)
+    )
     assert (str(vl_engine) in loaded) == expect_loaded
     assert (runtime.vl_sa_engine is not None) == expect_loaded
+
+
+def test_optimized_action_head_loads_mask_aware_vl_engine_with_strict_vl_padding_mask(tmp_path):
+    head = _strict_head(True)
+    runtime, loaded, vl_engine = _construct_optimized_runner(tmp_path, "full_pipeline", True, head)
+    assert str(vl_engine) in loaded
+    assert runtime.vl_sa_engine is not None
+
+
+@pytest.mark.parametrize("strict", [True, False])
+def test_optimized_action_head_refuses_vl_engine_with_mismatched_mask_input(strict, tmp_path):
+    """An engine exported with the other strict_vl_padding_mask setting must be rebuilt."""
+    head = _strict_head(strict)
+    closed = []
+    with pytest.raises(ValueError, match="attention_mask binding"):
+        _construct_optimized_runner(
+            tmp_path, "full_pipeline", True, head, engine_has_mask=not strict, closed=closed
+        )
+    assert closed == [str(tmp_path / "vl_self_attention.engine")]
+
+
+def test_optimized_action_head_ignores_vl_engine_left_from_an_earlier_export(tmp_path):
+    """An export that kept VL attention in PyTorch makes an engine beside it stale."""
+    head = _strict_head(False)
+    runtime, loaded, vl_engine = _construct_optimized_runner(
+        tmp_path, "full_pipeline", True, head, vl_self_attention_exported=False
+    )
+    assert str(vl_engine) not in loaded
+    assert runtime.vl_sa_engine is None

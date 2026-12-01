@@ -188,9 +188,7 @@ class CachedCrossKVDiT(nn.Module):
         if attention.norm_q is not None:
             query = attention.norm_q(query)
 
-        zero = torch.zeros((), dtype=query.dtype, device=query.device)
-        negative_infinity = torch.full((), float("-inf"), dtype=query.dtype, device=query.device)
-        additive_mask = torch.where(attention_mask[:, None, None, :], zero, negative_infinity)
+        additive_mask = _additive_attention_mask(attention_mask[:, None, None, :], query.dtype)
         from gr00t.model.modules.dit import _sdpa_context
 
         # Match the upstream DiT's Spark math-SDPA workaround during export checks.
@@ -221,8 +219,11 @@ class CachedCrossKVDiT(nn.Module):
         output_modulation,
         image_mask,
         backbone_attention_mask,
+        hidden_attention_mask=None,
     ):
-        hidden_states = sa_embs.contiguous()
+        from gr00t.model.modules.dit import _mask_hidden_states
+
+        hidden_states = _mask_hidden_states(sa_embs.contiguous(), hidden_attention_mask)
         image_attention_mask = image_mask & backbone_attention_mask
         non_image_attention_mask = (~image_mask) & backbone_attention_mask
 
@@ -238,7 +239,7 @@ class CachedCrossKVDiT(nn.Module):
                 from gr00t.model.modules.dit import _sdpa_context
 
                 with _sdpa_context():
-                    attention_output = block.attn1(normalized)
+                    attention_output = block.attn1(normalized, attention_mask=hidden_attention_mask)
             else:
                 if index % (2 * self.dit.attend_text_every_n_blocks) == 0:
                     attention_mask = non_image_attention_mask
@@ -257,11 +258,13 @@ class CachedCrossKVDiT(nn.Module):
                 attention_output = block.final_dropout(attention_output)
             hidden_states = attention_output + hidden_states
             hidden_states = block.ff(block.norm3(hidden_states)) + hidden_states
+            hidden_states = _mask_hidden_states(hidden_states, hidden_attention_mask)
 
         shift, scale = output_modulation.chunk(2, dim=-1)
         hidden_states = self.dit.norm_out(hidden_states)
         hidden_states = hidden_states * (1 + scale[:, None]) + shift[:, None]
-        return self.dit.proj_out_2(hidden_states)
+        hidden_states = _mask_hidden_states(hidden_states, hidden_attention_mask)
+        return _mask_hidden_states(self.dit.proj_out_2(hidden_states), hidden_attention_mask)
 
 
 def save_action_head_constants(policy, dit_model, output_dir: str, batch_size: int):
@@ -386,6 +389,7 @@ def export_optimized_dit(
             timestep,
             image_mask,
             backbone_attention_mask,
+            hidden_attention_mask=None,
         ):
             return self.dit(
                 sa_embs,
@@ -393,6 +397,7 @@ def export_optimized_dit(
                 timestep,
                 image_mask=image_mask,
                 backbone_attention_mask=backbone_attention_mask,
+                hidden_attention_mask=hidden_attention_mask,
             )
 
     wrapped_model = CalibrationWrapper(dit_model).to(dtype).eval().cuda()
@@ -416,6 +421,13 @@ def export_optimized_dit(
         .expand(batch_size, *captured_inputs.backbone_attention_mask.shape[1:])
         .to(device="cuda", dtype=torch.bool)
     )
+    hidden_attention_mask = (
+        None
+        if captured_inputs.hidden_attention_mask is None
+        else captured_inputs.hidden_attention_mask[:1]
+        .expand(batch_size, *captured_inputs.hidden_attention_mask.shape[1:])
+        .to(device="cuda", dtype=torch.bool)
+    )
     if pre_export_fn is not None:
         pre_export_fn(wrapped_model)
 
@@ -437,6 +449,7 @@ def export_optimized_dit(
             reference_timestep,
             image_mask,
             backbone_attention_mask,
+            hidden_attention_mask,
         )
         optimized_output = optimized_dit(
             sa_embs,
@@ -446,6 +459,7 @@ def export_optimized_dit(
             output_modulation,
             image_mask,
             backbone_attention_mask,
+            hidden_attention_mask,
         )
     cosine = F.cosine_similarity(
         reference_output.float().flatten().unsqueeze(0),
@@ -502,6 +516,9 @@ def export_optimized_dit(
         "image_mask",
         "backbone_attention_mask",
     ]
+    if hidden_attention_mask is not None:
+        optimized_inputs += (hidden_attention_mask,)
+        input_names.append("hidden_attention_mask")
     attention_handles = _patch_dit_attn_for_export(dit_model)
     try:
         with torch.inference_mode():
@@ -657,6 +674,7 @@ class DiTInputCapture:
         self.timestep = None
         self.image_mask = None
         self.backbone_attention_mask = None
+        self.hidden_attention_mask = None
 
     def hook_fn(self, module, args, kwargs):
         """Pre-forward hook to capture inputs."""
@@ -670,6 +688,10 @@ class DiTInputCapture:
             bb_mask = kwargs.get("backbone_attention_mask")
             if bb_mask is not None:
                 self.backbone_attention_mask = bb_mask.detach().cpu().clone()
+            # Passed only by a strict_action_padding_mask checkpoint.
+            hidden_mask = kwargs.get("hidden_attention_mask")
+            if hidden_mask is not None:
+                self.hidden_attention_mask = hidden_mask.detach().cpu().clone()
 
             self.captured = True
             logger.info("  Captured DiT inputs:")
@@ -680,6 +702,8 @@ class DiTInputCapture:
                 logger.info(f"    image_mask: {self.image_mask.shape}")
             if self.backbone_attention_mask is not None:
                 logger.info(f"    backbone_attention_mask: {self.backbone_attention_mask.shape}")
+            if self.hidden_attention_mask is not None:
+                logger.info(f"    hidden_attention_mask: {self.hidden_attention_mask.shape}")
 
 
 class ViTInputCapture:
@@ -1470,6 +1494,11 @@ def prepare_observation(policy, dataset, traj_idx=0):
 # ============================================================
 
 
+def exports_vl_self_attention(action_head) -> bool:
+    """Whether full_pipeline writes vl_self_attention.onnx; an Identity module has none."""
+    return not isinstance(action_head.vl_self_attention, nn.Identity)
+
+
 def export_vl_self_attention_to_onnx(
     policy,
     output_dir,
@@ -1485,13 +1514,18 @@ def export_vl_self_attention_to_onnx(
     This module sits between VLLN and the DiT, transforming backbone
     embeddings. If the model has no vl_self_attention (nn.Identity), skip.
 
-    Input: hidden_states [B, T, backbone_embedding_dim]  (T is dynamic)
-    Output: hidden_states [B, T, backbone_embedding_dim]
+    Input: hidden_states [B, T, backbone_embedding_dim] (T is dynamic).
+    When the action head masks VL padding (``mask_vl_padding``: strict_vl_padding_mask,
+    unless vl_self_attention uses positional embeddings), also export attention_mask
+    [B, T] (True means valid).
+    Output: hidden_states [B, T, backbone_embedding_dim].
+    Otherwise the legacy single-input engine contract is preserved. Changing
+    ``mask_vl_padding`` requires re-exporting and rebuilding the VL engine.
     """
-    vl_sa = policy.model.action_head.vl_self_attention
-    if isinstance(vl_sa, nn.Identity):
+    if not exports_vl_self_attention(policy.model.action_head):
         logger.info("  vl_self_attention is Identity — skipping export")
         return None
+    vl_sa = policy.model.action_head.vl_self_attention
 
     logger.info("\n" + "=" * 80)
     logger.info("Exporting VL Self-Attention to ONNX")
@@ -1499,11 +1533,33 @@ def export_vl_self_attention_to_onnx(
 
     config = policy.model.action_head.config
     dtype = dtype_override or (torch.bfloat16 if use_bf16 else torch.float32)
-    model = vl_sa.to(dtype).eval().cuda()
+
+    class VLAttentionWrapper(nn.Module):
+        def __init__(self, transformer):
+            super().__init__()
+            self.transformer = transformer
+
+        def forward(self, hidden_states, attention_mask=None):
+            if attention_mask is None:
+                return self.transformer(hidden_states)
+            return self.transformer(hidden_states, attention_mask=attention_mask)
+
+    strict = policy.model.action_head.mask_vl_padding
+    # A wrapper also keeps the legacy exporter from passing the transformer's
+    # keyword-only attention_mask argument positionally in single-input mode.
+    model = VLAttentionWrapper(vl_sa).to(dtype).eval().cuda()
 
     hidden_states = torch.randn(
         batch_size, vl_seq_len, config.backbone_embedding_dim, dtype=dtype, device="cuda"
     )
+    inputs = (hidden_states,)
+    input_names = ["hidden_states"]
+    dynamic_axes = {"hidden_states": {1: "seq_len"}, "output": {1: "seq_len"}}
+    if strict:
+        attention_mask = torch.ones(batch_size, vl_seq_len, dtype=torch.bool, device="cuda")
+        inputs += (attention_mask,)
+        input_names.append("attention_mask")
+        dynamic_axes["attention_mask"] = {1: "seq_len"}
     logger.info(f"  hidden_states: {hidden_states.shape} ({hidden_states.dtype})")
 
     output_path = os.path.join(output_dir, "vl_self_attention.onnx")
@@ -1513,22 +1569,27 @@ def export_vl_self_attention_to_onnx(
         pre_export_fn(model)
 
     logger.info(f"  Exporting to {output_path}...")
-    with torch.inference_mode():
-        torch.onnx.export(
-            model,
-            (hidden_states,),
-            output_path,
-            input_names=["hidden_states"],
-            output_names=["output"],
-            dynamic_axes={
-                "hidden_states": {1: "seq_len"},
-                "output": {1: "seq_len"},
-            },
-            opset_version=19,
-            do_constant_folding=True,
-            export_params=True,
-            dynamo=False,
-        )
+    # As in the DiT export, pass the mask to SDPA as additive in the compute dtype;
+    # a bool mask makes TorchScript compute every attention layer in FP32.
+    # TRT mha_v2 can produce NaNs with -inf padding bias at longer VL lengths.
+    # A finite dtype minimum still suppresses padded keys without that failure.
+    attention_handles = _patch_dit_attn_for_export(vl_sa) if strict else []
+    try:
+        with torch.inference_mode():
+            torch.onnx.export(
+                model,
+                inputs,
+                output_path,
+                input_names=input_names,
+                output_names=["output"],
+                dynamic_axes=dynamic_axes,
+                opset_version=19,
+                do_constant_folding=True,
+                export_params=True,
+                dynamo=False,
+            )
+    finally:
+        _unpatch_dit_attn(attention_handles)
 
     logger.info("  VL Self-Attention exported successfully!")
     _consolidate_external_data(output_path)
@@ -1670,24 +1731,32 @@ def export_action_encoder_to_onnx(
 # ============================================================
 
 
+def _additive_attention_mask(mask, dtype):
+    """Convert a bool keep-mask to an additive mask with a finite floor.
+
+    With a -inf floor, TensorRT fused attention on H100 emits NaN for valid
+    tokens once a sample carries long padding.
+    """
+    zero = torch.zeros((), dtype=dtype, device=mask.device)
+    floor = torch.full((), torch.finfo(dtype).min, dtype=dtype, device=mask.device)
+    return torch.where(mask, zero, floor)
+
+
 def _dit_attn_bool_mask_to_additive_pre_hook(module, args, kwargs):
-    """Convert bool attention_mask to additive (0/-inf) in the compute dtype."""
+    """Convert bool attention_mask to additive (0/finfo.min) in the compute dtype."""
     am = kwargs.get("attention_mask")
     if am is None or am.dtype != torch.bool:
         return None
     q = args[0] if args else kwargs.get("hidden_states")
     if q is None:
         return None
-    dtype = q.dtype
-    zero = torch.zeros((), dtype=dtype, device=am.device)
-    ninf = torch.full((), float("-inf"), dtype=dtype, device=am.device)
-    kwargs["attention_mask"] = torch.where(am, zero, ninf)
+    kwargs["attention_mask"] = _additive_attention_mask(am, q.dtype)
     return args, kwargs
 
 
 def _patch_dit_attn_for_export(dit_model):
     """Register pre-hooks on every BasicTransformerBlock.attn1 to enable TRT
-    mha_v2 fusion on cross-attn. Returns handles for restoration."""
+    mha_v2 fusion. Returns handles for restoration."""
     handles = []
     blocks = getattr(dit_model, "transformer_blocks", None)
     if blocks is None:
@@ -1711,6 +1780,48 @@ def _patch_dit_attn_for_export(dit_model):
 def _unpatch_dit_attn(handles):
     for h in handles:
         h.remove()
+
+
+DIT_EXPORT_MASKS = ("image_mask", "backbone_attention_mask", "hidden_attention_mask")
+
+
+class DiTExportWrapper(torch.nn.Module):
+    """Bind the exported DiT inputs to DiT keywords by name.
+
+    torch.onnx.export passes inputs positionally, calibration passes them by
+    keyword. Which masks exist depends on the DiT and the checkpoint settings,
+    so positional masks follow ``mask_names`` rather than a fixed signature.
+    """
+
+    def __init__(self, dit, mask_names):
+        super().__init__()
+        self.dit = dit
+        self.mask_names = tuple(mask_names)
+
+    def forward(self, sa_embs, vl_embs, timestep, *masks, **named_masks):
+        named_masks.update(zip(self.mask_names, masks))
+        kwargs = {
+            name: named_masks[name] for name in self.mask_names if named_masks.get(name) is not None
+        }
+        return self.dit(sa_embs, vl_embs, timestep, **kwargs)
+
+
+def dit_export_inputs(captured_inputs, batch_size, dtype, device):
+    """Return the DiT ONNX input names and matching example tensors."""
+    names = ["sa_embs", "vl_embs", "timestep"]
+    inputs = [
+        torch.randn((batch_size,) + captured_inputs.sa_embs.shape[1:], dtype=dtype, device=device),
+        torch.randn((batch_size,) + captured_inputs.vl_embs.shape[1:], dtype=dtype, device=device),
+        torch.ones((batch_size,), dtype=torch.int64, device=device),
+    ]
+    for name in DIT_EXPORT_MASKS:
+        captured = getattr(captured_inputs, name)
+        if captured is not None:
+            names.append(name)
+            inputs.append(
+                torch.ones((batch_size,) + captured.shape[1:], dtype=torch.bool, device=device)
+            )
+    return names, inputs
 
 
 def export_dit_to_onnx(
@@ -1756,55 +1867,11 @@ def export_dit_to_onnx(
     dit_model = dit_model.to(dtype).cuda()
 
     # Build the DiT wrapper up front so callers can run calibration through it.
-    has_image_mask = captured_inputs.image_mask is not None
-    has_backbone_mask = captured_inputs.backbone_attention_mask is not None
-
-    # Wrapper to convert positional args -> keyword args for DiT.
-    # torch.onnx.export uses positional args: `dit.forward(arg1, arg2...)`.
-    # DiT module uses keyword args: `dit.forward(hidden_states=....)`.
-    class DiTWrapper(torch.nn.Module):
-        def __init__(self, dit, use_image_mask, use_backbone_mask):
-            super().__init__()
-            self.dit = dit
-            self.use_image_mask = use_image_mask
-            self.use_backbone_mask = use_backbone_mask
-
-        def forward(
-            self, sa_embs, vl_embs, timestep, image_mask=None, backbone_attention_mask=None
-        ):
-            kwargs = {}
-            if self.use_image_mask and image_mask is not None:
-                kwargs["image_mask"] = image_mask
-            if self.use_backbone_mask and backbone_attention_mask is not None:
-                kwargs["backbone_attention_mask"] = backbone_attention_mask
-            return self.dit(sa_embs, vl_embs, timestep, **kwargs)
-
-    wrapped_model = DiTWrapper(dit_model, has_image_mask, has_backbone_mask)
+    input_names, export_inputs = dit_export_inputs(captured_inputs, batch_size, dtype, "cuda")
+    has_image_mask = "image_mask" in input_names
+    has_backbone_mask = "backbone_attention_mask" in input_names
+    wrapped_model = DiTExportWrapper(dit_model, input_names[3:])
     wrapped_model = wrapped_model.to(dtype).eval().cuda()
-
-    # Use captured shapes but replace batch dim (index 0) with batch_size
-    sa_shape = (batch_size,) + captured_inputs.sa_embs.shape[1:]
-    vl_shape = (batch_size,) + captured_inputs.vl_embs.shape[1:]
-    ts_shape = (batch_size,)
-
-    sa_embs = torch.randn(sa_shape, dtype=dtype, device="cuda")
-    vl_embs = torch.randn(vl_shape, dtype=dtype, device="cuda")
-    timestep = torch.ones(ts_shape, dtype=torch.int64, device="cuda")
-
-    export_inputs = [sa_embs, vl_embs, timestep]
-    input_names = ["sa_embs", "vl_embs", "timestep"]
-
-    if has_image_mask:
-        im_shape = (batch_size,) + captured_inputs.image_mask.shape[1:]
-        image_mask = torch.ones(im_shape, dtype=torch.bool, device="cuda")
-        export_inputs.append(image_mask)
-        input_names.append("image_mask")
-
-    if has_backbone_mask:
-        bm_shape = (batch_size,) + captured_inputs.backbone_attention_mask.shape[1:]
-        backbone_attention_mask = torch.ones(bm_shape, dtype=torch.bool, device="cuda")
-        export_inputs.append(backbone_attention_mask)
-        input_names.append("backbone_attention_mask")
 
     logger.info("  Export input shapes:")
     for name, tensor in zip(input_names, export_inputs):
@@ -2064,6 +2131,8 @@ def main(args):
         "backbone_embedding_dim": int(action_head_config.backbone_embedding_dim),
         "embodiment_tag": str(args.embodiment_tag),
         "export_mode": args.export_mode,
+        "vl_self_attention_exported": args.export_mode == "full_pipeline"
+        and exports_vl_self_attention(policy.model.action_head),
         "precision": args.precision,
         "vit_precision": vit_prec,
         "llm_precision": llm_prec,
@@ -2109,6 +2178,8 @@ def main(args):
         dit_input_names.append("image_mask")
     if dit_capture.backbone_attention_mask is not None:
         dit_input_names.append("backbone_attention_mask")
+    if dit_capture.hidden_attention_mask is not None:
+        dit_input_names.append("hidden_attention_mask")
 
     if quantized:
         from .n1d7_calibration import calibrate_component, capture_calibration_batches
@@ -2116,7 +2187,7 @@ def main(args):
         needed = {"dit"}
         if args.export_mode == "full_pipeline":
             needed |= {"vit", "llm"}
-            if not isinstance(policy.model.action_head.vl_self_attention, nn.Identity):
+            if exports_vl_self_attention(policy.model.action_head):
                 needed.add("vl_sa")
         logger.info("\n[Step 3.5] Capturing calibration data (before any quantization)...")
         calib_batches = capture_calibration_batches(

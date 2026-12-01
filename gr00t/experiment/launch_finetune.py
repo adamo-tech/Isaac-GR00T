@@ -76,6 +76,8 @@ def build_config(ft_config: FinetuneConfig) -> Config:
     config.model.tune_projector = ft_config.tune_projector
     config.model.tune_diffusion_model = ft_config.tune_diffusion_model
     config.model.state_dropout_prob = ft_config.state_dropout_prob
+    config.model.strict_vl_padding_mask = ft_config.strict_vl_padding_mask
+    config.model.strict_action_padding_mask = ft_config.strict_action_padding_mask
     config.model.random_rotation_angle = ft_config.random_rotation_angle
     config.model.color_jitter_params = ft_config.color_jitter_params
     config.model.use_percentiles = ft_config.use_percentiles
@@ -122,6 +124,14 @@ def build_config(ft_config: FinetuneConfig) -> Config:
     config.training.save_only_model = ft_config.save_only_model
     config.training.resume_from_checkpoint = ft_config.resume_from_checkpoint
     config.training.skip_weight_loading = ft_config.skip_weight_loading
+
+    config.data.loader = ft_config.data_loader
+    config.data.fast_loader = {
+        "decode_threads": ft_config.fast_decode_threads,
+        "ffmpeg_threads": ft_config.fast_ffmpeg_threads,
+        "shuffle_buffer": ft_config.fast_shuffle_buffer,
+        "min_fill": ft_config.fast_min_fill,
+    }
 
     return config
 

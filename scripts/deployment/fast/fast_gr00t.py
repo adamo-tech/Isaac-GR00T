@@ -380,9 +380,9 @@ class FastGr00t:
     def _part_b(self, c, fah):
         feats = self.llm.out["embeddings"]
         self_attention_input = self.ah.vlln(feats.to(self.dtype))
-        self_attention_mask = c["token_mask"][None, None]
+        self_attention_mask = c["token_mask"][None]
         torch._dynamo.mark_dynamic(self_attention_input, 1)
-        torch._dynamo.mark_dynamic(self_attention_mask, 2)
+        torch._dynamo.mark_dynamic(self_attention_mask, 1)
         vl = c["vl_self_attention"](self_attention_input, attention_mask=self_attention_mask)
         state_features = self.ah.state_encoder(self.state, self.emb_id)
         kv = fah.cross_kv(vl, c["token_mask"])
