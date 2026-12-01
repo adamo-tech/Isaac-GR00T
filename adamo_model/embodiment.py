@@ -208,13 +208,13 @@ def lora_settings(rank, processor, base_checkpoint, parts):
     )
 
 
-def letterbox(image):
+def letterbox(image, target_height=IMAGE_SIZE, target_width=IMAGE_SIZE):
     height, width = image.shape[:2]
-    ratio = max(width / IMAGE_SIZE, height / IMAGE_SIZE)
+    ratio = max(width / target_width, height / target_height)
     resized_height, resized_width = int(height / ratio), int(width / ratio)
     resized = torch.nn.functional.interpolate(image.permute(2, 0, 1)[None].float(), size=(resized_height, resized_width), mode="bilinear", antialias=True)
-    placed = torch.zeros((IMAGE_SIZE, IMAGE_SIZE, 3), dtype=torch.uint8, device=image.device)
-    top, left = (IMAGE_SIZE - resized_height) // 2, (IMAGE_SIZE - resized_width) // 2
+    placed = torch.zeros((target_height, target_width, 3), dtype=torch.uint8, device=image.device)
+    top, left = (target_height - resized_height) // 2, (target_width - resized_width) // 2
     placed[top : top + resized_height, left : left + resized_width] = resized[0].round().clamp(0, 255).to(torch.uint8).permute(1, 2, 0)
     return placed
 
