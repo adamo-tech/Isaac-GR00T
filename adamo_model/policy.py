@@ -155,7 +155,7 @@ def fast_policy(gr00t_policy, model_directory, name, height, width):
     return fast
 
 
-def load(policy):
+def load(policy, warm=None):
     weights = model_storage.fetch(policy["model_weights"])
     mapping = json.loads((weights / "mapping.json").read_text())
     model_directory = assemble_model_dir(

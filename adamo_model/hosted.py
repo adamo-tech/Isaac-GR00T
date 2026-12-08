@@ -37,6 +37,12 @@ def checkpoint_directory(uri):
     return directory
 
 
+def check_camera_count(modality_config, mapping):
+    camera_count = len(modality_config["video"].modality_keys)
+    if len(mapping["images"]) != camera_count:
+        raise ValueError(f"This model takes {camera_count} images, and its mapping has {len(mapping['images'])}.")
+
+
 class HostedPolicy:
     def __init__(self, fast, mapping):
         self.fast = fast
@@ -57,14 +63,16 @@ class HostedPolicy:
         return self.fast.get_action(gr00t_observation, action_prefix, inference_delay)
 
     @classmethod
-    def load(cls, spec):
+    def load(cls, spec, warm=None):
         mapping = spec["mapping"]
+
+        if warm is not None:
+            check_camera_count(warm.fast.mc, mapping)
+            warm.fast.gen.manual_seed(0)
+            return cls(warm.fast, mapping)
+
         model_directory = checkpoint_directory(spec["checkpoint"])
         gr00t_policy = Gr00tPolicy(cls.EMBODIMENT_TAG, str(model_directory), device="cuda:0")
-        camera_count = len(gr00t_policy.get_modality_config()["video"].modality_keys)
-
-        if len(mapping["images"]) != camera_count:
-            raise ValueError(f"This model takes {camera_count} images, and its mapping has {len(mapping['images'])}.")
-
+        check_camera_count(gr00t_policy.get_modality_config(), mapping)
         fast = policy.fast_policy(gr00t_policy, model_directory, spec["base_model"], cls.IMAGE_HEIGHT, cls.IMAGE_WIDTH)
         return cls(fast, mapping)
