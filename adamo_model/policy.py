@@ -155,17 +155,15 @@ def fast_policy(gr00t_policy, model_directory, name, height, width):
     return fast
 
 
-def load(policy, warm=None):
+def load(policy, base_checkpoint):
     weights = model_storage.fetch(policy["model_weights"])
     mapping = json.loads((weights / "mapping.json").read_text())
-    model_directory = assemble_model_dir(
-        embodiment.base_checkpoint(), weights, Path(tempfile.mkdtemp())
-    )
+    model_directory = assemble_model_dir(base_checkpoint, weights, Path(tempfile.mkdtemp()))
     gr00t_policy = load_lora_policy(model_directory, weights, embodiment.EMBODIMENT_TAG.value)
     fast = fast_policy(
         gr00t_policy,
         model_directory,
-        f"{len(mapping['images'])}-cameras",
+        f"{mapping['base_model']}/{len(mapping['images'])}-cameras",
         embodiment.IMAGE_SIZE,
         embodiment.IMAGE_SIZE,
     )
