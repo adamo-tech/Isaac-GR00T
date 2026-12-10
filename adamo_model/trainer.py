@@ -106,7 +106,7 @@ class Trainer:
         self.state_ranges = embodiment.ranges(state_parts(self.parts))
         self.action_ranges = embodiment.ranges(action_parts(self.parts))
         set_seed(self.seed)
-        self.base_checkpoint = embodiment.base_checkpoint()
+        self.base_checkpoint = self.checkpoint()
         self.pipeline = embodiment.pipeline(self.base_checkpoint)
 
         if self.pipeline.config.training.tf32:
@@ -130,6 +130,13 @@ class Trainer:
                 torch.load(state_directory / OPTIMIZER_FILE, map_location="cuda", weights_only=True)
             )
 
+    @staticmethod
+    def checkpoint():
+        return embodiment.base_checkpoint()
+
+    def pretrained_start(self):
+        return embodiment.pretrained_start(self.base_checkpoint, self.parts)
+
     def add_episodes(self, episodes):
         self.episodes += episodes
 
@@ -150,9 +157,7 @@ class Trainer:
                 self.seed,
             ),
         )
-        self.lora = embodiment.lora_settings(
-            self.rank, self.processor, self.base_checkpoint, self.parts
-        )
+        self.lora = embodiment.lora_settings(self.rank, self.processor, *self.pretrained_start())
         apply_lora(self.model, self.lora)
         self.model.to("cuda").train()
 

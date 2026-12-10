@@ -2,10 +2,12 @@ from gr00t.data.embodiment_tags import EmbodimentTag
 from gr00t.data.state_action.droid_frame import compute_eef_9d
 import numpy
 
-from adamo_model.hosted import HostedPolicy
+from adamo_model import policy, trainer
+from adamo_model.hosted import HostedPolicy, checkpoint_directory
 
 
 class Droid(HostedPolicy):
+    CHECKPOINT = "hf://nvidia/GR00T-N1.7-DROID@113eb584e6b4a0c3214483c53bce132cd0ddf5e7"
     EMBODIMENT_TAG = EmbodimentTag.OXE_DROID_RELATIVE_EEF_RELATIVE_JOINT
     IMAGE_HEIGHT = 180
     IMAGE_WIDTH = 320
@@ -25,4 +27,13 @@ class Droid(HostedPolicy):
         return numpy.concatenate([actions["joint_position"][0], is_closed], axis=1).astype(numpy.float32)
 
 
-load = Droid.load
+class Trainer(trainer.Trainer):
+    base_model = "nvidia/GR00T-N1.7-DROID"
+
+    @staticmethod
+    def checkpoint():
+        return checkpoint_directory(Droid.CHECKPOINT)
+
+
+def load(spec, warm=None):
+    return policy.load(spec, Trainer.checkpoint()) if "model_weights" in spec else Droid.load(spec, warm)

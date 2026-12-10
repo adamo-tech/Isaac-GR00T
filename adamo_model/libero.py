@@ -1,13 +1,16 @@
 from gr00t.data.embodiment_tags import EmbodimentTag
 import numpy
+from runtime.embodiment import action_parts, state_parts
 
-from adamo_model.hosted import HostedPolicy
+from adamo_model import policy, trainer
+from adamo_model.hosted import HostedPolicy, checkpoint_directory
 
 
 POSE_KEYS = ("x", "y", "z", "roll", "pitch", "yaw")
 
 
 class Libero(HostedPolicy):
+    CHECKPOINT = "hf://nvidia/GR00T-N1.7-LIBERO@658540327860f93dd2cb9c1ed3e3b10fb792a0eb/libero_10"
     EMBODIMENT_TAG = EmbodimentTag.LIBERO_PANDA
     IMAGE_HEIGHT = 256
     IMAGE_WIDTH = 256
@@ -27,4 +30,23 @@ class Libero(HostedPolicy):
         return numpy.concatenate([*[actions[key][0] for key in POSE_KEYS], gripper], axis=1).astype(numpy.float32)
 
 
-load = Libero.load
+def kind_sizes(parts):
+    return [(part["kind"], part["size"]) for part in parts]
+
+
+class Trainer(trainer.Trainer):
+    base_model = "nvidia/GR00T-N1.7-LIBERO"
+
+    @staticmethod
+    def checkpoint():
+        return checkpoint_directory(Libero.CHECKPOINT)
+
+    def pretrained_start(self):
+        if kind_sizes(state_parts(self.parts)) == [("controls", 6), ("gripper", 2)] and kind_sizes(action_parts(self.parts)) == [("controls", 6), ("gripper", 1)]:
+            return "libero_sim", list(range(8)), list(range(7))
+
+        return super().pretrained_start()
+
+
+def load(spec, warm=None):
+    return policy.load(spec, Trainer.checkpoint()) if "model_weights" in spec else Libero.load(spec, warm)

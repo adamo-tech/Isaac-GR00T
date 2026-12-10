@@ -3,6 +3,7 @@ import tempfile
 
 from gr00t.policy.gr00t_policy import Gr00tPolicy
 from runtime import model_storage
+import torch
 
 from adamo_model import policy
 from adamo_model.embodiment import letterbox
@@ -54,13 +55,20 @@ class HostedPolicy:
     def get_action(self, observation, task, action_prefix=None, inference_delay=0):
         gr00t_observation = {
             "video": {
-                name: letterbox(observation["images"][key], self.IMAGE_HEIGHT, self.IMAGE_WIDTH)[None, None]
+                name: torch.stack([letterbox(tick["images"][key], self.IMAGE_HEIGHT, self.IMAGE_WIDTH) for tick in self.video_ticks(observation)])[None]
                 for name, key in self.image_keys.items()
             },
             "state": {name: values[None, None] for name, values in self.state(observation["state"]).items()},
             "language": {self.language_key: [[task]]},
         }
         return self.fast.get_action(gr00t_observation, action_prefix, inference_delay)
+
+    def video_ticks(self, observation):
+        return [observation]
+
+    @staticmethod
+    def model_directory(spec):
+        return checkpoint_directory(spec["checkpoint"])
 
     @classmethod
     def load(cls, spec, warm=None):
@@ -71,7 +79,7 @@ class HostedPolicy:
             warm.fast.gen.manual_seed(0)
             return cls(warm.fast, mapping)
 
-        model_directory = checkpoint_directory(spec["checkpoint"])
+        model_directory = cls.model_directory(spec)
         gr00t_policy = Gr00tPolicy(cls.EMBODIMENT_TAG, str(model_directory), device="cuda:0")
         check_camera_count(gr00t_policy.get_modality_config(), mapping)
         fast = policy.fast_policy(gr00t_policy, model_directory, spec["base_model"], cls.IMAGE_HEIGHT, cls.IMAGE_WIDTH)

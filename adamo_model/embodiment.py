@@ -196,8 +196,7 @@ def pretrained_start(base_checkpoint, parts):
     return None, None, None
 
 
-def lora_settings(rank, processor, base_checkpoint, parts):
-    tag, state_map, action_map = pretrained_start(base_checkpoint, parts)
+def lora_settings(rank, processor, tag, state_map, action_map):
     return LoraSettings(
         rank=rank,
         alpha=2 * rank,
