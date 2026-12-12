@@ -218,15 +218,18 @@ def letterbox(image, target_height=IMAGE_SIZE, target_width=IMAGE_SIZE):
     return placed
 
 
-def gr00t_observation(observation, prompt, image_keys, parts):
+def gr00t_observation(observation, prompt, image_keys, parts, language_key, height, width):
     state = numpy.asarray(observation["state"], dtype=numpy.float32)
     return {
-        "video": {key: letterbox(observation["images"][key])[None, None] for key in image_keys},
+        "video": {
+            name: letterbox(observation["images"][key], height, width)[None, None]
+            for name, key in image_keys.items()
+        },
         "state": {
             name: state[start:end][None, None]
             for name, (start, end) in ranges(state_parts(parts)).items()
         },
-        "language": {LANGUAGE_KEY: [[prompt]]},
+        "language": {language_key: [[prompt]]},
     }
 
 

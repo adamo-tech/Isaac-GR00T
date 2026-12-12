@@ -36,4 +36,5 @@ class Trainer(trainer.Trainer):
 
 
 def load(spec, warm=None):
-    return policy.load(spec, Trainer.checkpoint()) if "model_weights" in spec else Droid.load(spec, warm)
+    is_hosted = "model_weights" not in spec and not spec.get("is_uploaded")
+    return Droid.load(spec, warm) if is_hosted else policy.load(spec, Trainer.checkpoint())
